@@ -39,6 +39,8 @@ import tempfile
 import threading
 import time
 import sqlite3
+import httpx
+import uuid
 from collections import OrderedDict
 from contextvars import copy_context
 from pathlib import Path
@@ -54,7 +56,14 @@ from typing import Dict, Optional, Any, List, Union
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
 from agent.async_utils import safe_schedule_threadsafe
 from agent.i18n import t
+from agent.display import _detect_tool_failure
 from hermes_cli.config import cfg_get
+from hermes_cli.kernel_dispatch import (
+    async_claim_thinker_dispatch,
+    async_complete_thinker_dispatch,
+    async_fail_thinker_dispatch,
+    async_heartbeat_thinker_dispatch,
+)
 from hermes_cli.fallback_config import get_fallback_chain
 
 # --- Agent cache tuning ---------------------------------------------------
@@ -1998,6 +2007,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     _stop_task: Optional[asyncio.Task] = None
     _session_model_overrides: Dict[str, Dict[str, str]] = {}
     _session_reasoning_overrides: Dict[str, Dict[str, Any]] = {}
+    _kernel_active_dispatch_ids: Dict[str, str] = {}
 
     def __init__(self, config: Optional[GatewayConfig] = None):
         global _gateway_runner_ref
@@ -2078,6 +2088,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._pending_native_image_paths_by_session: Dict[str, List[str]] = {}
         self._busy_ack_ts: Dict[str, float] = {}  # last busy-ack timestamp per session (debounce)
         self._session_run_generation: Dict[str, int] = {}
+        self._kernel_session_ids: Dict[str, str] = {}
+        self._kernel_active_run_ids: Dict[str, str] = {}
+        self._kernel_active_dispatch_ids: Dict[str, str] = {}
         # LRU cache of live SessionSources keyed by session_key. Used by
         # fallback routing paths (shutdown notifications, synthetic
         # background-process events) when the persisted origin is missing
@@ -3424,6 +3437,450 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return "queue" if input_mode == "queue" else "interrupt"
 
     @staticmethod
+    def _load_kernel_url() -> str:
+        cfg = _load_gateway_runtime_config()
+        url = str(cfg_get(cfg, "gateway", "kernel_url", default="") or "").strip()
+        return url.rstrip("/")
+
+    def _get_event_kernel_dispatch(self, event: Optional[MessageEvent]) -> dict:
+        if event is None:
+            return {}
+        data = getattr(event, "_kernel_dispatch", None)
+        return data if isinstance(data, dict) else {}
+
+    def _set_event_kernel_dispatch(self, event: Optional[MessageEvent], data: dict) -> None:
+        if event is None or not isinstance(data, dict):
+            return
+        setattr(event, "_kernel_dispatch", data)
+
+    def _ensure_kernel_dispatch_state(self) -> None:
+        if not hasattr(self, "_kernel_session_ids"):
+            self._kernel_session_ids = {}
+        if not hasattr(self, "_kernel_active_run_ids"):
+            self._kernel_active_run_ids = {}
+        if not hasattr(self, "_kernel_active_dispatch_ids"):
+            self._kernel_active_dispatch_ids = {}
+
+    def _clear_kernel_dispatch(self, session_key: str) -> None:
+        self._ensure_kernel_dispatch_state()
+        self._kernel_session_ids.pop(session_key, None)
+        self._kernel_active_run_ids.pop(session_key, None)
+        self._kernel_active_dispatch_ids.pop(session_key, None)
+
+    def _reset_session_for_kernel_new_task(self, session_key: str) -> bool:
+        new_entry = self.session_store.reset_session(session_key)
+        if new_entry is None:
+            return False
+        self._evict_cached_agent(session_key)
+        self._session_model_overrides.pop(session_key, None)
+        self._set_session_reasoning_override(session_key, None)
+        if hasattr(self, "_pending_model_notes"):
+            self._pending_model_notes.pop(session_key, None)
+        self._clear_session_boundary_security_state(session_key)
+        self._clear_kernel_dispatch(session_key)
+        return True
+
+    @staticmethod
+    def _kernel_resume_system_message(resume_context: Optional[dict]) -> str:
+        if not isinstance(resume_context, dict) or not resume_context:
+            return ""
+        parts = []
+        task_id = str(resume_context.get("task_id") or "").strip()
+        goal = str(resume_context.get("goal") or "").strip()
+        current_step = str(resume_context.get("current_step") or "").strip()
+        current_step_name = str(resume_context.get("current_step_name") or "").strip()
+        resume_summary = str(resume_context.get("resume_summary") or "").strip()
+        last_run_id = str(resume_context.get("last_run_id") or "").strip()
+        last_interrupted_run_id = str(resume_context.get("last_interrupted_run_id") or "").strip()
+        if task_id:
+            parts.append(f"task_id={task_id}")
+        if goal:
+            parts.append(f"goal={goal}")
+        if current_step:
+            parts.append(f"current_step={current_step}")
+        if current_step_name:
+            parts.append(f"current_step_name={current_step_name}")
+        if resume_summary:
+            parts.append(f"resume_summary={resume_summary}")
+        if last_run_id:
+            parts.append(f"last_run_id={last_run_id}")
+        if last_interrupted_run_id:
+            parts.append(f"last_interrupted_run_id={last_interrupted_run_id}")
+        if not parts:
+            return ""
+        return "[Kernel resume context] " + " | ".join(parts)
+
+    @staticmethod
+    def _kernel_response_only_result(kernel_decision: dict) -> dict:
+        return {
+            "final_response": str(kernel_decision.get("kernel_response") or ""),
+            "messages": [],
+            "api_calls": 0,
+            "completed": True,
+            "failed": False,
+            "partial": False,
+            "interrupted": False,
+            "response_previewed": False,
+            "kernel_handled": True,
+        }
+
+    async def _dispatch_kernel_user_message(
+        self,
+        event: MessageEvent,
+        session_key: str,
+        *,
+        mode: str = "auto",
+    ) -> dict:
+        existing = self._get_event_kernel_dispatch(event)
+        if existing:
+            return existing
+
+        kernel_url = self._load_kernel_url()
+        if not kernel_url:
+            return {}
+
+        text = (event.text or "").strip()
+        if not text:
+            return {}
+
+        self._ensure_kernel_dispatch_state()
+        store = getattr(self, "session_store", None)
+        entry = store._entries.get(session_key) if store is not None else None
+        runtime_session_id = getattr(entry, "session_id", "") or session_key
+        payload = {
+            "text": text,
+            "runtime_session_id": runtime_session_id,
+            "runtime_type": "gateway",
+            "agent_id": "hermes-gateway",
+            "external_source": (
+                event.source.platform.value if getattr(event.source, "platform", None) else ""
+            ),
+            "target_session_id": self._kernel_session_ids.get(session_key, ""),
+            "mode": mode,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    f"{kernel_url}/kms/dispatch-user-message",
+                    json=payload,
+                )
+                resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            logger.warning("Kernel dispatch failed for session %s: %s", session_key, exc)
+            return {}
+
+        kernel_session_id = str(data.get("kernel_session_id") or "").strip()
+        run_id = str(data.get("run_id") or "").strip()
+        thinker_dispatch_id = str(data.get("thinker_dispatch_id") or "").strip()
+        if kernel_session_id:
+            self._kernel_session_ids[session_key] = kernel_session_id
+        if run_id:
+            self._kernel_active_run_ids[session_key] = run_id
+        if thinker_dispatch_id:
+            self._kernel_active_dispatch_ids[session_key] = thinker_dispatch_id
+        self._set_event_kernel_dispatch(event, data)
+        return data
+
+    async def _submit_kernel_event(
+        self,
+        kernel_session_id: str,
+        *,
+        request_type: str,
+        payload: dict,
+        kernel_run_id: str = "",
+        intent_version: int = 0,
+    ) -> bool:
+        if not kernel_session_id:
+            return False
+
+        kernel_url = self._load_kernel_url()
+        if not kernel_url:
+            return False
+
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    f"{kernel_url}/kms/request",
+                    json={
+                        "session_id": kernel_session_id,
+                        "component": "thinker",
+                        "request_type": request_type,
+                        "payload": payload,
+                        "intent_version": intent_version,
+                        "run_id": kernel_run_id,
+                    },
+                )
+            if resp.status_code == 400:
+                detail = ""
+                try:
+                    detail = str(resp.json().get("detail") or "")
+                except Exception:
+                    detail = resp.text
+                if "Stale thinker run" in detail:
+                    return False
+            resp.raise_for_status()
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Kernel event submit failed for session %s run %s type %s: %s",
+                kernel_session_id,
+                kernel_run_id,
+                request_type,
+                exc,
+            )
+            return False
+
+    async def _submit_kernel_run_result(
+        self,
+        kernel_session_id: str,
+        kernel_run_id: str,
+        result: Optional[dict],
+    ) -> None:
+        if not kernel_session_id or not kernel_run_id or not isinstance(result, dict):
+            return
+
+        final_response = str(result.get("final_response") or "").strip()
+        summary = final_response[:200]
+        if result.get("interrupted"):
+            status = "interrupted"
+        elif result.get("failed") or result.get("error"):
+            status = "failed"
+        else:
+            status = "completed"
+
+        payload = {
+            "result_id": kernel_run_id,
+            "ref": kernel_run_id,
+            "status": status,
+            "summary": summary,
+            "error": str(result.get("error") or "")[:200],
+        }
+        await self._submit_kernel_event(
+            kernel_session_id,
+            request_type="RawResultAvailable",
+            payload=payload,
+            kernel_run_id=kernel_run_id,
+        )
+
+    @staticmethod
+    def _kernel_tool_input_summary(tool_name: str, args: Any) -> str:
+        if isinstance(args, str):
+            return args[:200]
+        if not isinstance(args, dict):
+            return str(args or "")[:200]
+        try:
+            text = json.dumps(args, ensure_ascii=False, default=str)
+        except Exception:
+            text = str(args)
+        return text[:200]
+
+    @staticmethod
+    def _kernel_tool_output_summary(result: Any) -> str:
+        if isinstance(result, str):
+            return result[:200]
+        try:
+            text = json.dumps(result, ensure_ascii=False, default=str)
+        except Exception:
+            text = str(result)
+        return text[:200]
+
+    @staticmethod
+    def _kernel_step_id(kernel_run_id: str, step_id: str = "") -> str:
+        resolved = str(step_id or "").strip()
+        return resolved or kernel_run_id or f"run_{uuid.uuid4().hex[:12]}"
+
+    @staticmethod
+    def _kernel_todo_step_id(todo_store: Any, *, cached_step_id: str = "") -> str:
+        cached = str(cached_step_id or "").strip()
+        if todo_store is None or not hasattr(todo_store, "read"):
+            return cached
+        try:
+            items = todo_store.read()
+        except Exception:
+            return cached
+        if not isinstance(items, list):
+            return cached
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            status = str(item.get("status") or "").strip().lower()
+            if item_id and status == "in_progress":
+                return item_id
+        return cached
+
+    def _kernel_step_id_from_agent(
+        self,
+        agent: Any,
+        kernel_run_id: str,
+        *,
+        cached_step_id: str = "",
+    ) -> str:
+        todo_store = getattr(agent, "_todo_store", None) if agent is not None else None
+        todo_step_id = self._kernel_todo_step_id(
+            todo_store,
+            cached_step_id=cached_step_id,
+        )
+        return self._kernel_step_id(kernel_run_id, todo_step_id)
+
+    async def _submit_kernel_task_terminal_event(
+        self,
+        kernel_session_id: str,
+        kernel_run_id: str,
+        result: Optional[dict],
+        *,
+        step_id: str = "",
+    ) -> None:
+        if not kernel_session_id or not kernel_run_id or not isinstance(result, dict):
+            return
+
+        step_id = self._kernel_step_id(kernel_run_id, step_id)
+        if result.get("interrupted"):
+            request_type = "TaskFailed"
+            payload = {
+                "step_id": step_id,
+                "error": str(result.get("interrupt_message") or "interrupted")[:200],
+            }
+        elif result.get("failed") or result.get("error"):
+            request_type = "TaskFailed"
+            payload = {
+                "step_id": step_id,
+                "error": str(result.get("error") or "failed")[:200],
+            }
+        else:
+            request_type = "TaskCompleted"
+            payload = {"step_id": step_id}
+
+        await self._submit_kernel_event(
+            kernel_session_id,
+            request_type=request_type,
+            payload=payload,
+            kernel_run_id=kernel_run_id,
+        )
+
+    async def _claim_kernel_dispatch(
+        self,
+        session_key: str,
+        kernel_dispatch: dict,
+    ) -> str:
+        dispatch_id = str(kernel_dispatch.get("thinker_dispatch_id") or "").strip()
+        if not dispatch_id:
+            return ""
+
+        kernel_url = self._load_kernel_url()
+        if not kernel_url:
+            return dispatch_id
+
+        try:
+            claimed = await async_claim_thinker_dispatch(
+                kernel_url,
+                dispatch_id=dispatch_id,
+                thinker_id="hermes-gateway",
+                kernel_session_id=str(kernel_dispatch.get("kernel_session_id") or ""),
+                task_id=str(kernel_dispatch.get("task_id") or ""),
+            )
+            if claimed:
+                self._kernel_active_dispatch_ids[session_key] = dispatch_id
+                await async_heartbeat_thinker_dispatch(
+                    kernel_url,
+                    dispatch_id=dispatch_id,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Kernel thinker dispatch claim failed for session %s dispatch %s: %s",
+                session_key,
+                dispatch_id,
+                exc,
+            )
+        return dispatch_id
+
+    async def _finish_kernel_dispatch(
+        self,
+        session_key: str,
+        dispatch_id: str,
+        kernel_run_id: str,
+        result: Optional[dict],
+    ) -> None:
+        if not dispatch_id:
+            return
+
+        kernel_url = self._load_kernel_url()
+        if not kernel_url:
+            return
+
+        try:
+            if isinstance(result, dict) and (
+                result.get("interrupted") or result.get("failed") or result.get("error")
+            ):
+                error = str(
+                    result.get("interrupt_message")
+                    or result.get("error")
+                    or "failed"
+                )[:200]
+                await async_fail_thinker_dispatch(
+                    kernel_url,
+                    dispatch_id=dispatch_id,
+                    error=error,
+                    session_status="running",
+                )
+            else:
+                await async_complete_thinker_dispatch(
+                    kernel_url,
+                    dispatch_id=dispatch_id,
+                    session_status="running",
+                )
+            if self._kernel_active_run_ids.get(session_key) == kernel_run_id:
+                self._kernel_active_run_ids.pop(session_key, None)
+            if self._kernel_active_dispatch_ids.get(session_key) == dispatch_id:
+                self._kernel_active_dispatch_ids.pop(session_key, None)
+        except Exception as exc:
+            logger.warning(
+                "Kernel thinker dispatch finish failed for session %s dispatch %s: %s",
+                session_key,
+                dispatch_id,
+                exc,
+            )
+
+    async def _complete_kernel_run(
+        self,
+        session_key: str,
+        kernel_session_id: str,
+        kernel_run_id: str,
+        *,
+        session_status: str = "running",
+    ) -> None:
+        if not kernel_session_id or not kernel_run_id:
+            return
+
+        kernel_url = self._load_kernel_url()
+        if not kernel_url:
+            return
+
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    f"{kernel_url}/kms/complete-run",
+                    json={
+                        "session_id": kernel_session_id,
+                        "run_id": kernel_run_id,
+                        "session_status": session_status,
+                    },
+                )
+            if resp.status_code == 409:
+                return
+            resp.raise_for_status()
+            if self._kernel_active_run_ids.get(session_key) == kernel_run_id:
+                self._kernel_active_run_ids.pop(session_key, None)
+        except Exception as exc:
+            logger.warning(
+                "Kernel complete-run failed for session %s run %s: %s",
+                session_key,
+                kernel_run_id,
+                exc,
+            )
+
+    @staticmethod
     def _load_restart_drain_timeout() -> float:
         """Load graceful gateway restart/stop drain timeout in seconds."""
         raw = os.getenv("HERMES_RESTART_DRAIN_TIMEOUT", "").strip()
@@ -3703,10 +4160,37 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         running_agent = self._running_agents.get(session_key)
 
         effective_mode = self._busy_input_mode
+        kernel_decision = await self._dispatch_kernel_user_message(event, session_key)
+        kernel_action = str(kernel_decision.get("action") or "").strip()
+        if kernel_action == "respond_from_kernel":
+            reply_anchor = self._reply_anchor_for_event(event)
+            thread_meta = self._thread_metadata_for_source(event.source, reply_anchor)
+            await adapter._send_with_retry(
+                chat_id=event.source.chat_id,
+                content=str(kernel_decision.get("kernel_response") or ""),
+                reply_to=(
+                    reply_anchor
+                    if event.source.platform == Platform.TELEGRAM
+                    and event.source.chat_type == "dm"
+                    and event.source.thread_id
+                    else (None if event.source.platform == Platform.TELEGRAM and event.source.thread_id else event.message_id)
+                ),
+                metadata=thread_meta,
+            )
+            return True
+        if kernel_action == "interrupt_and_replan":
+            effective_mode = "interrupt"
+        elif kernel_action == "start_new_task":
+            if self._reset_session_for_kernel_new_task(session_key):
+                self._set_event_kernel_dispatch(event, {})
+                kernel_decision = await self._dispatch_kernel_user_message(event, session_key, mode="new_task")
+            effective_mode = "interrupt"
+
         busy_text_mode = getattr(self, "_busy_text_mode", "interrupt")
         if (
             event.message_type == MessageType.TEXT
             and busy_text_mode == "queue"
+            and not kernel_action
             and effective_mode != "steer"
         ):
             return False
@@ -7540,14 +8024,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # broken judge never breaks normal message handling.
             try:
                 _final_text = ""
+                _kernel_handled = False
                 if isinstance(_agent_result, dict):
                     _final_text = str(_agent_result.get("final_response") or "")
+                    _kernel_handled = bool(_agent_result.get("kernel_handled"))
                 elif isinstance(_agent_result, str):
                     _final_text = _agent_result
                 # Skip for empty responses (interrupted / errored) — the
                 # judge would almost always say "continue" and we'd loop
                 # on error. Let the user drive the next turn.
-                if _final_text.strip():
+                if _final_text.strip() and not _kernel_handled:
                     try:
                         session_entry = self.session_store.get_or_create_session(source)
                     except Exception:
@@ -8507,6 +8993,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if message_text is None:
             return
 
+        kernel_decision = await self._dispatch_kernel_user_message(event, session_key)
+        kernel_action = str(kernel_decision.get("action") or "").strip()
+        if (
+            kernel_action == "respond_from_kernel"
+            or kernel_decision.get("requires_thinker") is False
+        ):
+            response = str(kernel_decision.get("kernel_response") or "")
+            adapter = self.adapters.get(source.platform)
+            if adapter and response:
+                reply_anchor = self._reply_anchor_for_event(event)
+                await adapter._send_with_retry(
+                    chat_id=source.chat_id,
+                    content=response,
+                    reply_to=(
+                        reply_anchor
+                        if source.platform == Platform.TELEGRAM
+                        and source.chat_type == "dm"
+                        and source.thread_id
+                        else (None if source.platform == Platform.TELEGRAM and source.thread_id else event.message_id)
+                    ),
+                    metadata=self._thread_metadata_for_source(source, reply_anchor),
+                )
+            return self._kernel_response_only_result(kernel_decision)
+
+        resume_note = self._kernel_resume_system_message(kernel_decision.get("resume_context"))
+        if resume_note:
+            context_prompt = (context_prompt + "\n\n" + resume_note).strip()
+
         # Bind this gateway run generation to the adapter's active-session
         # event so deferred post-delivery callbacks can be released by the
         # same run that registered them.
@@ -8540,6 +9054,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 run_generation=run_generation,
                 event_message_id=self._reply_anchor_for_event(event),
                 channel_prompt=event.channel_prompt,
+                kernel_dispatch=kernel_decision,
             )
 
             # Stop persistent typing indicator now that the agent is done
@@ -13021,6 +13536,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _interrupt_depth: int = 0,
         event_message_id: Optional[str] = None,
         channel_prompt: Optional[str] = None,
+        kernel_dispatch: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -13034,6 +13550,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         This is run in a thread pool to not block the event loop.
         Supports interruption via new messages.
         """
+        kernel_dispatch = kernel_dispatch or {}
+        kernel_session_id = str(kernel_dispatch.get("kernel_session_id") or "")
+        kernel_run_id = str(kernel_dispatch.get("run_id") or "")
+        kernel_dispatch_id = ""
+
         # ---- Proxy mode: delegate to remote API server ----
         if self._get_proxy_url():
             return await self._run_agent_via_proxy(
@@ -13046,6 +13567,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 run_generation=run_generation,
                 event_message_id=event_message_id,
             )
+
+        kernel_dispatch_id = await self._claim_kernel_dispatch(
+            session_key or "",
+            kernel_dispatch,
+        )
 
         from run_agent import AIAgent
         import queue
@@ -13725,7 +14251,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         result_holder = [None]  # Mutable container for the result
         tools_holder = [None]   # Mutable container for the tool definitions
         stream_consumer_holder = [None]  # Mutable container for stream consumer
-        
+        _kernel_current_step_id = [""]
+        _kernel_reasoning_last_sent = [""]
+        _kernel_reasoning_last_sent_at = [0.0]
+        _kernel_reasoning_min_interval = 0.75
+
         # Bridge sync step_callback → async hooks.emit for agent:step events
         _loop_for_step = asyncio.get_running_loop()
         _hooks_ref = self.hooks
@@ -13805,6 +14335,102 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if getattr(res, "success", False) and mid:
                         _cleanup_msg_ids.append(str(mid))
                 _fut.add_done_callback(_track_status_id)
+
+        def _schedule_kernel_event(request_type: str, payload: dict) -> None:
+            if not kernel_session_id or not kernel_run_id or not _run_still_current():
+                return
+            safe_schedule_threadsafe(
+                self._submit_kernel_event(
+                    kernel_session_id,
+                    request_type=request_type,
+                    payload=payload,
+                    kernel_run_id=kernel_run_id,
+                ),
+                _loop_for_step,
+                logger=logger,
+                log_message=f"kernel {request_type} scheduling error",
+            )
+
+        def _resolve_kernel_step_id() -> str:
+            resolved = self._kernel_step_id_from_agent(
+                agent_holder[0],
+                kernel_run_id,
+                cached_step_id=_kernel_current_step_id[0],
+            )
+            _kernel_current_step_id[0] = resolved
+            return resolved
+
+        def _kernel_tool_start_callback_sync(call_id, tool_name, args) -> None:
+            if not _run_still_current():
+                return
+            _schedule_kernel_event(
+                "ToolStarted",
+                {
+                    "action_id": str(call_id or ""),
+                    "step_id": _resolve_kernel_step_id(),
+                    "tool": str(tool_name or ""),
+                    "input_summary": self._kernel_tool_input_summary(tool_name, args),
+                    "runtime_refs": {
+                        "tool_call_id": str(call_id or ""),
+                    },
+                },
+            )
+
+        def _kernel_tool_complete_callback_sync(call_id, tool_name, args, function_result) -> None:
+            if not _run_still_current():
+                return
+            action_id = str(call_id or "")
+            result_text = function_result if isinstance(function_result, str) else self._kernel_tool_output_summary(function_result)
+            is_failure, _failure_suffix = _detect_tool_failure(str(tool_name or ""), result_text if isinstance(result_text, str) else None)
+            if is_failure:
+                _schedule_kernel_event(
+                    "ToolFailed",
+                    {
+                        "action_id": action_id,
+                        "step_id": _resolve_kernel_step_id(),
+                        "error": self._kernel_tool_output_summary(function_result),
+                        "runtime_refs": {
+                            "tool_call_id": action_id,
+                        },
+                    },
+                )
+                return
+            _schedule_kernel_event(
+                "ToolCompleted",
+                {
+                    "action_id": action_id,
+                    "step_id": _resolve_kernel_step_id(),
+                    "output_summary": self._kernel_tool_output_summary(function_result),
+                    "runtime_refs": {
+                        "tool_call_id": action_id,
+                    },
+                },
+            )
+
+        def _kernel_reasoning_callback_sync(text: str) -> None:
+            if not _run_still_current():
+                return
+            summary = str(text or "").strip()
+            if not summary:
+                return
+            summary = summary[:500]
+            now = time.time()
+            if summary == _kernel_reasoning_last_sent[0] and now - _kernel_reasoning_last_sent_at[0] < _kernel_reasoning_min_interval:
+                return
+            _kernel_reasoning_last_sent[0] = summary
+            _kernel_reasoning_last_sent_at[0] = now
+            _schedule_kernel_event(
+                "ReasoningSummary",
+                {
+                    "reasoning_id": f"reason_{uuid.uuid4().hex[:12]}",
+                    "summary": summary,
+                },
+            )
+
+        def _combined_tool_start_callback(call_id, tool_name, args) -> None:
+            if _voice_ack_guild[0] is not None:
+                voice_ack_callback(call_id, tool_name, args)
+            _kernel_tool_start_callback_sync(call_id, tool_name, args)
 
         def run_sync():
             # The conditional re-assignment of `message` further below
@@ -14046,9 +14672,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             agent.tool_progress_callback = progress_callback if tool_progress_enabled else None
             # Discord voice verbal-ack hook (fires once per turn on first tool
             # call; armed only when in a voice channel with the mixer running).
-            agent.tool_start_callback = (
-                voice_ack_callback if _voice_ack_guild[0] is not None else None
-            )
+            agent.tool_start_callback = _combined_tool_start_callback
+            agent.tool_complete_callback = _kernel_tool_complete_callback_sync
+            agent.reasoning_callback = _kernel_reasoning_callback_sync
             agent.step_callback = _step_callback_sync if _hooks_ref.loaded_hooks else None
             agent.stream_delta_callback = _stream_delta_cb
             agent.interim_assistant_callback = _interim_assistant_cb if _want_interim_messages else None
@@ -15340,6 +15966,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 next_message = pending
                 next_message_id = None
                 next_channel_prompt = None
+                next_kernel_dispatch = self._get_event_kernel_dispatch(pending_event)
                 if pending_event is not None:
                     next_source = getattr(pending_event, "source", None) or source
                     if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(session_id):
@@ -15348,6 +15975,39 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             session_key or "?",
                         )
                         return result
+                    next_kernel_dispatch = await self._dispatch_kernel_user_message(
+                        pending_event,
+                        session_key,
+                    )
+                    next_kernel_action = str(next_kernel_dispatch.get("action") or "").strip()
+                    if next_kernel_action == "respond_from_kernel":
+                        response = str(next_kernel_dispatch.get("kernel_response") or "")
+                        if response:
+                            _followup_adapter = self.adapters.get(next_source.platform)
+                            if _followup_adapter is not None:
+                                reply_anchor = self._reply_anchor_for_event(pending_event)
+                                await _followup_adapter._send_with_retry(
+                                    chat_id=next_source.chat_id,
+                                    content=response,
+                                    reply_to=(
+                                        reply_anchor
+                                        if next_source.platform == Platform.TELEGRAM
+                                        and next_source.chat_type == "dm"
+                                        and next_source.thread_id
+                                        else (None if next_source.platform == Platform.TELEGRAM and next_source.thread_id else getattr(pending_event, "message_id", None))
+                                    ),
+                                    metadata=self._thread_metadata_for_source(next_source, reply_anchor),
+                                )
+                        return result
+                    if next_kernel_action == "start_new_task":
+                        new_entry = self.session_store.get_or_create_session(next_source)
+                        session_id = new_entry.session_id
+                        updated_history = self.session_store.load_transcript(session_id)
+                        context = build_session_context(next_source, self.config, new_entry)
+                        context_prompt = build_session_context_prompt(context)
+                    resume_note = self._kernel_resume_system_message(next_kernel_dispatch.get("resume_context"))
+                    if resume_note:
+                        context_prompt = (context_prompt + "\n\n" + resume_note).strip()
                     next_message = await self._prepare_inbound_message_text(
                         event=pending_event,
                         source=next_source,
@@ -15382,6 +16042,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _interrupt_depth=_interrupt_depth + 1,
                     event_message_id=next_message_id,
                     channel_prompt=next_channel_prompt,
+                    kernel_dispatch=next_kernel_dispatch,
                 )
                 return _preserve_queued_followup_history_offset(result, followup_result)
         finally:
@@ -15440,6 +16101,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         await task
                     except asyncio.CancelledError:
                         pass
+            await self._submit_kernel_run_result(
+                kernel_session_id,
+                kernel_run_id,
+                result_holder[0],
+            )
+            await self._submit_kernel_task_terminal_event(
+                kernel_session_id,
+                kernel_run_id,
+                result_holder[0],
+                step_id=_resolve_kernel_step_id(),
+            )
+            if kernel_dispatch_id:
+                await self._finish_kernel_dispatch(
+                    session_key or "",
+                    kernel_dispatch_id,
+                    kernel_run_id,
+                    result_holder[0],
+                )
+            else:
+                await self._complete_kernel_run(
+                    session_key or "",
+                    kernel_session_id,
+                    kernel_run_id,
+                )
 
         # If streaming already delivered the response, mark it so the
         # caller's send() is skipped (avoiding duplicate messages).

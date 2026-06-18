@@ -3,9 +3,14 @@
 Verifies that users get an immediate status response instead of total silence
 when the agent is working on a task. See PR fix for the @Lonely__MH report.
 """
+import os
 import time
+import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 # ---------------------------------------------------------------------------
@@ -66,6 +71,7 @@ def _make_runner():
     runner._draining = False
     runner._busy_text_mode = "interrupt"
     runner.adapters = {}
+    runner._kernel_active_dispatch_ids = {}
     runner.config = MagicMock()
     runner.config.group_sessions_per_user = True
     runner.config.thread_sessions_per_user = False
@@ -466,8 +472,11 @@ class TestBusySessionAck:
         assert "10 min" in content  # elapsed
 
     @pytest.mark.asyncio
-    async def test_telegram_omits_status_detail_by_default(self):
+    async def test_telegram_omits_status_detail_by_default(self, monkeypatch):
         """Telegram busy acks stay concise unless busy_ack_detail is enabled."""
+        import gateway.run as _gr
+
+        monkeypatch.setattr(_gr, "_load_gateway_config", lambda: {})
         runner, sentinel = _make_runner()
         runner._busy_input_mode = "interrupt"
         adapter = _make_adapter()
@@ -551,6 +560,643 @@ class TestBusySessionAck:
 
         result = await runner._handle_active_session_busy_message(event, sk)
         assert result is False  # not handled, let default path try
+
+
+class TestBusySessionKernelDispatch:
+    """Kernel decisions must override the local busy-mode fallback."""
+
+    @pytest.mark.asyncio
+    async def test_kernel_respond_from_kernel_replies_without_interrupt(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._busy_input_mode = "queue"
+        runner._busy_text_mode = "queue"
+        runner._reply_anchor_for_event = lambda event: event.message_id
+        runner._thread_metadata_for_source = lambda source, reply_anchor=None: {"reply": reply_anchor}
+        adapter = _make_adapter()
+
+        event = _make_event(text="现在进度如何")
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+
+        agent = MagicMock()
+        runner._running_agents[sk] = agent
+        runner._dispatch_kernel_user_message = AsyncMock(
+            return_value={
+                "action": "respond_from_kernel",
+                "requires_thinker": False,
+                "kernel_response": "当前任务进行到第 2 步",
+            }
+        )
+
+        result = await GatewayRunner._handle_active_session_busy_message(runner, event, sk)
+
+        assert result is True
+        agent.interrupt.assert_not_called()
+        assert sk not in adapter._pending_messages
+        adapter._send_with_retry.assert_awaited_once()
+        assert adapter._send_with_retry.await_args.kwargs["content"] == "当前任务进行到第 2 步"
+
+    @pytest.mark.asyncio
+    async def test_kernel_interrupt_and_replan_forces_interrupt(self):
+        """Kernel interrupt_and_replan should override queue defaults."""
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._busy_input_mode = "queue"
+        runner._busy_text_mode = "queue"
+        adapter = _make_adapter()
+
+        event = _make_event(text="switch to a different plan")
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+
+        agent = MagicMock()
+        runner._running_agents[sk] = agent
+        runner._dispatch_kernel_user_message = AsyncMock(
+            return_value={"action": "interrupt_and_replan"}
+        )
+
+        result = await GatewayRunner._handle_active_session_busy_message(runner, event, sk)
+
+        assert result is True
+        runner._dispatch_kernel_user_message.assert_awaited_once_with(event, sk)
+        agent.interrupt.assert_called_once_with("switch to a different plan")
+        assert adapter._pending_messages[sk] is event
+        content = adapter._send_with_retry.call_args.kwargs.get("content", "")
+        assert "Interrupting" in content
+
+    @pytest.mark.asyncio
+    async def test_kernel_start_new_task_resets_then_redispatches(self):
+        """Kernel start_new_task should reset first, then redispatch in new_task mode."""
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._busy_input_mode = "queue"
+        adapter = _make_adapter()
+
+        event = _make_event(text="start this as a fresh task")
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+
+        agent = MagicMock()
+        runner._running_agents[sk] = agent
+        runner._reset_session_for_kernel_new_task = MagicMock(return_value=True)
+        dispatches = [
+            {"action": "start_new_task"},
+            {
+                    "action": "start_new_task",
+                    "kernel_session_id": "ks-new",
+                    "run_id": "run-new",
+            },
+        ]
+
+        async def _dispatch(event_arg, _session_key, *, mode="auto"):
+            data = dispatches.pop(0)
+            setattr(event_arg, "_kernel_dispatch", data)
+            return data
+
+        runner._dispatch_kernel_user_message = AsyncMock(side_effect=_dispatch)
+
+        result = await GatewayRunner._handle_active_session_busy_message(runner, event, sk)
+
+        assert result is True
+        runner._reset_session_for_kernel_new_task.assert_called_once_with(sk)
+        assert runner._dispatch_kernel_user_message.await_count == 2
+        assert runner._dispatch_kernel_user_message.await_args_list[0].args == (event, sk)
+        assert runner._dispatch_kernel_user_message.await_args_list[1].args == (event, sk)
+        assert runner._dispatch_kernel_user_message.await_args_list[1].kwargs == {
+            "mode": "new_task"
+        }
+        assert getattr(event, "_kernel_dispatch", {})["run_id"] == "run-new"
+        agent.interrupt.assert_called_once_with("start this as a fresh task")
+        assert adapter._pending_messages[sk] is event
+
+
+class TestBusySessionKernelLiveDispatch:
+    """Live kernel smoke tests for the gateway busy-session interrupt path."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not os.environ.get("HERMES_GATEWAY_LIVE_KERNEL_URL", "").strip(),
+        reason="set HERMES_GATEWAY_LIVE_KERNEL_URL=http://127.0.0.1:8420 to run",
+    )
+    async def test_live_kernel_interrupt_and_stale_run_rejection(self, monkeypatch):
+        """Real gateway runner path should interrupt the old run and stale-reject it."""
+        from gateway.run import GatewayRunner
+        import gateway.run as _gr
+
+        kernel_url = os.environ["HERMES_GATEWAY_LIVE_KERNEL_URL"].strip().rstrip("/")
+        runner, _sentinel = _make_runner()
+        runner._busy_input_mode = "queue"
+        runner._busy_text_mode = "queue"
+        runner._kernel_session_ids = {}
+        runner._kernel_active_run_ids = {}
+        runner._session_model_overrides = {}
+        runner._pending_model_notes = {}
+        runner._set_session_reasoning_override = lambda *_args, **_kwargs: None
+        runner._clear_session_boundary_security_state = lambda *_args, **_kwargs: None
+        runner._evict_cached_agent = lambda *_args, **_kwargs: None
+        runner._load_kernel_url = lambda: kernel_url
+
+        monkeypatch.setattr(
+            _gr,
+            "_load_gateway_config",
+            lambda: {
+                "display": {"platforms": {"telegram": {"busy_ack_detail": False}}},
+                "onboarding": {"seen": {"busy_input_prompt": True}},
+            },
+        )
+
+        adapter = _make_adapter(platform_val="telegram")
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id=f"live-kernel-{uuid.uuid4().hex[:8]}",
+            chat_type="dm",
+            user_id="live-user",
+        )
+        sk = build_session_key(source)
+        runtime_session_id = f"live-gateway-{uuid.uuid4().hex[:12]}"
+        runner.session_store = types.SimpleNamespace(
+            _entries={sk: types.SimpleNamespace(session_id=runtime_session_id)}
+        )
+        runner.adapters[source.platform] = adapter
+
+        first_event = MessageEvent(
+            text="请开始一个长任务",
+            message_type=MessageType.TEXT,
+            source=source,
+            message_id="live-msg-1",
+        )
+        second_event = MessageEvent(
+            text="现在改成处理这条新请求",
+            message_type=MessageType.TEXT,
+            source=source,
+            message_id="live-msg-2",
+        )
+
+        kernel_session_id = ""
+        try:
+            first_dispatch = await GatewayRunner._dispatch_kernel_user_message(
+                runner,
+                first_event,
+                sk,
+            )
+            assert first_dispatch["action"] == "start_new_task"
+            kernel_session_id = first_dispatch["kernel_session_id"]
+            first_run_id = first_dispatch["run_id"]
+            assert kernel_session_id
+            assert first_run_id
+            assert runner._kernel_session_ids[sk] == kernel_session_id
+            assert runner._kernel_active_run_ids[sk] == first_run_id
+
+            running_agent = MagicMock()
+            runner._running_agents[sk] = running_agent
+            runner._running_agents_ts[sk] = time.time()
+
+            handled = await GatewayRunner._handle_active_session_busy_message(
+                runner,
+                second_event,
+                sk,
+            )
+            assert handled is True
+
+            second_dispatch = getattr(second_event, "_kernel_dispatch", {})
+            assert second_dispatch["action"] == "interrupt_and_replan"
+            second_run_id = second_dispatch["run_id"]
+            assert second_run_id
+            assert second_run_id != first_run_id
+            assert runner._kernel_active_run_ids[sk] == second_run_id
+            running_agent.interrupt.assert_called_once_with("现在改成处理这条新请求")
+            assert adapter._pending_messages[sk] is second_event
+
+            stale_ok = await GatewayRunner._submit_kernel_event(
+                runner,
+                kernel_session_id,
+                request_type="RawResultAvailable",
+                payload={
+                    "result_id": first_run_id,
+                    "ref": first_run_id,
+                    "status": "interrupted",
+                    "summary": "stale run should be rejected",
+                    "error": "",
+                },
+                kernel_run_id=first_run_id,
+            )
+            assert stale_ok is False
+
+            current_ok = await GatewayRunner._submit_kernel_event(
+                runner,
+                kernel_session_id,
+                request_type="RawResultAvailable",
+                payload={
+                    "result_id": second_run_id,
+                    "ref": second_run_id,
+                    "status": "completed",
+                    "summary": "current run should be accepted",
+                    "error": "",
+                },
+                kernel_run_id=second_run_id,
+            )
+            assert current_ok is True
+
+            await GatewayRunner._complete_kernel_run(
+                runner,
+                sk,
+                kernel_session_id,
+                second_run_id,
+            )
+            assert sk not in runner._kernel_active_run_ids
+        finally:
+            if kernel_session_id:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    await client.delete(f"{kernel_url}/kernel/sessions/{kernel_session_id}")
+
+
+class TestKernelRunReporting:
+    """Kernel run-result reporting must preserve stale-run safety."""
+
+    @pytest.mark.asyncio
+    async def test_submit_kernel_event_returns_false_for_stale_run(self, monkeypatch):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._load_kernel_url = lambda: "http://kernel.local"
+
+        stale_response = MagicMock()
+        stale_response.status_code = 400
+        stale_response.text = "bad request"
+        stale_response.json.return_value = {"detail": "Stale thinker run: submitted run-old, active is run-new"}
+
+        class _FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def post(self, *args, **kwargs):
+                return stale_response
+
+        monkeypatch.setattr("gateway.run.httpx.AsyncClient", lambda timeout=5.0: _FakeClient())
+
+        ok = await GatewayRunner._submit_kernel_event(
+            runner,
+            "ks-1",
+            request_type="RawResultAvailable",
+            payload={"status": "interrupted"},
+            kernel_run_id="run-old",
+        )
+
+        assert ok is False
+
+    @pytest.mark.asyncio
+    async def test_submit_kernel_run_result_reports_status_summary(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._submit_kernel_event = AsyncMock(return_value=True)
+
+        result = {
+            "final_response": "final answer for user",
+            "failed": False,
+            "interrupted": False,
+            "error": "",
+        }
+
+        await GatewayRunner._submit_kernel_run_result(runner, "ks-2", "run-2", result)
+
+        runner._submit_kernel_event.assert_awaited_once_with(
+            "ks-2",
+            request_type="RawResultAvailable",
+            payload={
+                "result_id": "run-2",
+                "ref": "run-2",
+                "status": "completed",
+                "summary": "final answer for user",
+                "error": "",
+            },
+            kernel_run_id="run-2",
+        )
+
+    def test_kernel_step_id_from_agent_prefers_in_progress_todo(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        agent = SimpleNamespace(
+            _todo_store=SimpleNamespace(
+                read=lambda: [
+                    {"id": "step_todo_1", "content": "inspect repo", "status": "in_progress"},
+                ]
+            )
+        )
+
+        resolved = GatewayRunner._kernel_step_id_from_agent(
+            runner,
+            agent,
+            "run-2",
+        )
+
+        assert resolved == "step_todo_1"
+
+    @pytest.mark.asyncio
+    async def test_submit_kernel_task_terminal_event_reports_completed(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._submit_kernel_event = AsyncMock(return_value=True)
+
+        result = {
+            "final_response": "done",
+            "failed": False,
+            "interrupted": False,
+            "error": "",
+        }
+
+        await GatewayRunner._submit_kernel_task_terminal_event(
+            runner,
+            "ks-3",
+            "run-3",
+            result,
+        )
+
+        runner._submit_kernel_event.assert_awaited_once_with(
+            "ks-3",
+            request_type="TaskCompleted",
+            payload={"step_id": "run-3"},
+            kernel_run_id="run-3",
+        )
+
+    @pytest.mark.asyncio
+    async def test_submit_kernel_task_terminal_event_reports_failed(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._submit_kernel_event = AsyncMock(return_value=True)
+
+        result = {
+            "final_response": "",
+            "failed": True,
+            "interrupted": False,
+            "error": "boom",
+        }
+
+        await GatewayRunner._submit_kernel_task_terminal_event(
+            runner,
+            "ks-4",
+            "run-4",
+            result,
+        )
+
+        runner._submit_kernel_event.assert_awaited_once_with(
+            "ks-4",
+            request_type="TaskFailed",
+            payload={"step_id": "run-4", "error": "boom"},
+            kernel_run_id="run-4",
+        )
+
+    @pytest.mark.asyncio
+    async def test_submit_kernel_task_terminal_event_prefers_explicit_step_id(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._submit_kernel_event = AsyncMock(return_value=True)
+
+        result = {
+            "final_response": "done",
+            "failed": False,
+            "interrupted": False,
+            "error": "",
+        }
+
+        await GatewayRunner._submit_kernel_task_terminal_event(
+            runner,
+            "ks-5",
+            "run-5",
+            result,
+            step_id="step_todo_5",
+        )
+
+        runner._submit_kernel_event.assert_awaited_once_with(
+            "ks-5",
+            request_type="TaskCompleted",
+            payload={"step_id": "step_todo_5"},
+            kernel_run_id="run-5",
+        )
+
+    @pytest.mark.asyncio
+    async def test_claim_kernel_dispatch_claims_and_heartbeats(self, monkeypatch):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._load_kernel_url = lambda: "http://kernel.local"
+        claim = AsyncMock(return_value={"dispatch_id": "td_1"})
+        heartbeat = AsyncMock(return_value={"dispatch_id": "td_1"})
+        monkeypatch.setattr("gateway.run.async_claim_thinker_dispatch", claim)
+        monkeypatch.setattr("gateway.run.async_heartbeat_thinker_dispatch", heartbeat)
+
+        dispatch_id = await GatewayRunner._claim_kernel_dispatch(
+            runner,
+            "session-key",
+            {
+                "thinker_dispatch_id": "td_1",
+                "kernel_session_id": "ks_1",
+                "task_id": "task_1",
+            },
+        )
+
+        assert dispatch_id == "td_1"
+        claim.assert_awaited_once_with(
+            "http://kernel.local",
+            dispatch_id="td_1",
+            thinker_id="hermes-gateway",
+            kernel_session_id="ks_1",
+            task_id="task_1",
+        )
+        heartbeat.assert_awaited_once_with(
+            "http://kernel.local",
+            dispatch_id="td_1",
+        )
+        assert runner._kernel_active_dispatch_ids["session-key"] == "td_1"
+
+    @pytest.mark.asyncio
+    async def test_finish_kernel_dispatch_completes_without_old_complete_run(self, monkeypatch):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._load_kernel_url = lambda: "http://kernel.local"
+        runner._kernel_active_run_ids = {"session-key": "run_1"}
+        runner._kernel_active_dispatch_ids = {"session-key": "td_1"}
+        complete = AsyncMock(return_value={"dispatch_id": "td_1", "status": "completed"})
+        fail = AsyncMock()
+        monkeypatch.setattr("gateway.run.async_complete_thinker_dispatch", complete)
+        monkeypatch.setattr("gateway.run.async_fail_thinker_dispatch", fail)
+
+        await GatewayRunner._finish_kernel_dispatch(
+            runner,
+            "session-key",
+            "td_1",
+            "run_1",
+            {"final_response": "done", "failed": False, "interrupted": False},
+        )
+
+        complete.assert_awaited_once_with(
+            "http://kernel.local",
+            dispatch_id="td_1",
+            session_status="running",
+        )
+        fail.assert_not_awaited()
+        assert "session-key" not in runner._kernel_active_run_ids
+        assert "session-key" not in runner._kernel_active_dispatch_ids
+
+    @pytest.mark.asyncio
+    async def test_finish_kernel_dispatch_marks_interrupted_as_failed(self, monkeypatch):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._load_kernel_url = lambda: "http://kernel.local"
+        complete = AsyncMock()
+        fail = AsyncMock(return_value={"dispatch_id": "td_2", "status": "failed"})
+        monkeypatch.setattr("gateway.run.async_complete_thinker_dispatch", complete)
+        monkeypatch.setattr("gateway.run.async_fail_thinker_dispatch", fail)
+
+        await GatewayRunner._finish_kernel_dispatch(
+            runner,
+            "session-key",
+            "td_2",
+            "run_2",
+            {"interrupted": True, "interrupt_message": "new request"},
+        )
+
+        complete.assert_not_awaited()
+        fail.assert_awaited_once_with(
+            "http://kernel.local",
+            dispatch_id="td_2",
+            error="new request",
+            session_status="running",
+        )
+
+
+class TestKernelDispatchConsumption:
+    @pytest.mark.asyncio
+    async def test_handle_message_with_agent_returns_kernel_response_without_running_agent(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner.config = MagicMock()
+        runner.session_store = MagicMock()
+        session_entry = SimpleNamespace(
+            session_id="runtime-session",
+            session_key="agent:main:telegram:private:123:user1",
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+            was_auto_reset=False,
+            auto_reset_reason=None,
+        )
+        runner.session_store.get_or_create_session.return_value = session_entry
+        runner._session_key_for_source = lambda source: build_session_key(source)
+        runner._set_session_env = lambda context: []
+        runner._bind_adapter_run_generation = MagicMock()
+        runner._recover_telegram_topic_thread_id = lambda source: None
+        runner._prepare_inbound_message_text = AsyncMock(return_value="status?")
+        runner._dispatch_kernel_user_message = AsyncMock(
+            return_value={
+                "action": "respond_from_kernel",
+                "requires_thinker": False,
+                "kernel_response": "当前任务进行到第 2 步",
+            }
+        )
+        runner._thread_metadata_for_source = lambda source, reply_anchor=None: {"reply": reply_anchor}
+        runner._reply_anchor_for_event = lambda event: event.message_id
+        runner._run_agent = AsyncMock()
+        runner.adapters = {MagicMock(value="telegram"): _make_adapter()}
+        runner.hooks.emit = AsyncMock()
+
+        event = _make_event(text="现在进度如何")
+        source = event.source
+        adapter = _make_adapter()
+        runner.adapters = {source.platform: adapter}
+
+        with patch("gateway.run.build_session_context", return_value={}), \
+             patch("gateway.run.build_session_context_prompt", return_value="base context"), \
+             patch("gateway.run._load_gateway_config", return_value={}):
+            result = await GatewayRunner._handle_message_with_agent(
+                runner,
+                event,
+                source,
+                build_session_key(source),
+                1,
+            )
+
+        assert result["final_response"] == "当前任务进行到第 2 步"
+        assert result["kernel_handled"] is True
+        runner._run_agent.assert_not_awaited()
+        adapter._send_with_retry.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_handle_message_with_agent_appends_resume_context_before_run(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner.config = MagicMock()
+        runner.session_store = MagicMock()
+        session_entry = SimpleNamespace(
+            session_id="runtime-session",
+            session_key="agent:main:telegram:private:123:user1",
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+            was_auto_reset=False,
+            auto_reset_reason=None,
+        )
+        runner.session_store.get_or_create_session.return_value = session_entry
+        runner._session_key_for_source = lambda source: build_session_key(source)
+        runner._set_session_env = lambda context: []
+        runner._bind_adapter_run_generation = MagicMock()
+        runner._recover_telegram_topic_thread_id = lambda source: None
+        runner._prepare_inbound_message_text = AsyncMock(return_value="继续处理")
+        runner._dispatch_kernel_user_message = AsyncMock(
+            return_value={
+                "action": "interrupt_and_replan",
+                "requires_thinker": True,
+                "resume_context": {
+                    "task_id": "task_9",
+                    "goal": "finish the report",
+                    "current_step_name": "write summary",
+                },
+            }
+        )
+        runner._reply_anchor_for_event = lambda event: event.message_id
+        runner._run_agent = AsyncMock(
+            return_value={
+                "final_response": "done",
+                "messages": [],
+                "api_calls": 0,
+                "failed": False,
+                "partial": False,
+                "completed": True,
+                "response_previewed": False,
+            }
+        )
+        runner.adapters = {}
+        event = _make_event(text="继续刚才的任务")
+        source = event.source
+
+        with patch("gateway.run.build_session_context", return_value={}), \
+             patch("gateway.run.build_session_context_prompt", return_value="base context"), \
+             patch("gateway.run._load_gateway_config", return_value={}):
+            await GatewayRunner._handle_message_with_agent(
+                runner,
+                event,
+                source,
+                build_session_key(source),
+                1,
+            )
+
+        _, kwargs = runner._run_agent.await_args
+        assert kwargs["context_prompt"].startswith("base context")
+        assert "[Kernel resume context]" in kwargs["context_prompt"]
+        assert "task_id=task_9" in kwargs["context_prompt"]
 
 
 class TestBusySessionOnboardingHint:

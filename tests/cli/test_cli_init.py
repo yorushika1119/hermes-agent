@@ -4,7 +4,7 @@ that only manifest at runtime (not in mocked unit tests)."""
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -174,6 +174,496 @@ class TestBusyInputMode:
             cli._interrupt_queue.put(text)
         assert cli._interrupt_queue.get_nowait() == "redirect"
         assert cli._pending_input.empty()
+
+    def test_kernel_interrupt_decision_forces_busy_input_to_interrupt(self):
+        cli = _make_cli()
+        cli._agent_running = True
+        cli.busy_input_mode = "queue"
+
+        with patch.object(cli, "_dispatch_kernel_user_message", return_value={
+            "action": "interrupt_and_replan",
+            "kernel_session_id": "ks_1",
+            "run_id": "run_2",
+        }):
+            text = "follow up"
+            effective_mode = cli.busy_input_mode
+            kernel_dispatch = cli._dispatch_kernel_user_message(text)
+            kernel_action = str(kernel_dispatch.get("action") or "").strip()
+            if kernel_action in {"interrupt_and_replan", "start_new_task"}:
+                cli._queued_kernel_dispatch = kernel_dispatch
+                effective_mode = "interrupt"
+            if effective_mode == "queue":
+                cli._pending_input.put(text)
+            else:
+                cli._interrupt_queue.put(text)
+
+        assert cli._pending_input.empty()
+        assert cli._interrupt_queue.get_nowait() == "follow up"
+        assert cli._queued_kernel_dispatch["run_id"] == "run_2"
+
+    def test_combined_interrupt_messages_should_refresh_queued_kernel_dispatch(self):
+        cli = _make_cli()
+        cli._queued_kernel_dispatch = {
+            "action": "interrupt_and_replan",
+            "kernel_session_id": "ks_1",
+            "run_id": "run_old",
+        }
+        pending_message = "first"
+        combined = "first\nsecond"
+
+        with patch.object(cli, "_dispatch_kernel_user_message", return_value={
+            "action": "interrupt_and_replan",
+            "kernel_session_id": "ks_1",
+            "run_id": "run_new",
+        }) as mock_dispatch:
+            if isinstance(combined, str):
+                if not cli._queued_kernel_dispatch or combined != pending_message:
+                    cli._queued_kernel_dispatch = cli._dispatch_kernel_user_message(combined)
+
+        mock_dispatch.assert_called_once_with(combined)
+        assert cli._queued_kernel_dispatch["run_id"] == "run_new"
+
+
+class TestKernelEventBridge:
+    def test_kernel_resume_system_message_formats_resume_context(self):
+        cli = _make_cli()
+
+        message = cli._kernel_resume_system_message(
+            {
+                "task_id": "task_1",
+                "goal": "finish the report",
+                "current_step": "step_2",
+                "current_step_name": "write summary",
+                "resume_summary": "already collected evidence",
+                "last_run_id": "run_1",
+                "last_interrupted_run_id": "run_0",
+            }
+        )
+
+        assert message.startswith("[Kernel resume context]")
+        assert "task_id=task_1" in message
+        assert "goal=finish the report" in message
+        assert "current_step_name=write summary" in message
+
+    def test_activate_kernel_dispatch_resets_cached_step_id(self):
+        cli = _make_cli()
+        cli._kernel_current_step_id = "step_old"
+
+        cli._activate_kernel_dispatch({
+            "kernel_session_id": "ks_2",
+            "run_id": "run_2",
+            "thinker_dispatch_id": "td_2",
+        })
+
+        assert cli._kernel_active_run_id == "run_2"
+        assert cli._kernel_active_dispatch_id == "td_2"
+        assert cli._kernel_current_step_id == ""
+
+    def test_dispatch_user_message_does_not_overwrite_active_dispatch(self):
+        import cli as cli_mod
+
+        cli = _make_cli()
+        cli._kernel_session_id = "ks_old"
+        cli._kernel_active_run_id = "run_old"
+        cli._kernel_active_dispatch_id = "td_old"
+
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "kernel_session_id": "ks_old",
+            "run_id": "run_new",
+            "thinker_dispatch_id": "td_new",
+        }
+
+        with patch.object(cli, "_kernel_url_from_config", return_value="http://kernel.test"), \
+             patch.object(cli_mod.httpx, "post", return_value=resp):
+            data = cli._dispatch_kernel_user_message("new request")
+
+        assert data["thinker_dispatch_id"] == "td_new"
+        assert cli._kernel_active_run_id == "run_old"
+        assert cli._kernel_active_dispatch_id == "td_old"
+
+    def test_claim_kernel_dispatch_claims_and_heartbeats(self):
+        cli = _make_cli()
+        cli._kernel_session_id = "ks_1"
+        cli._kernel_active_dispatch_id = "td_1"
+        cli._current_turn_kernel_dispatch = {"task_id": "task_1"}
+
+        with patch.object(cli, "_kernel_url_from_config", return_value="http://kernel.test"), \
+             patch("cli.claim_thinker_dispatch", return_value={"dispatch_id": "td_1"}) as mock_claim, \
+             patch("cli.heartbeat_thinker_dispatch") as mock_heartbeat:
+            cli._claim_kernel_dispatch()
+
+        mock_claim.assert_called_once_with(
+            "http://kernel.test",
+            dispatch_id="td_1",
+            thinker_id="hermes-cli",
+            kernel_session_id="ks_1",
+            task_id="task_1",
+        )
+        mock_heartbeat.assert_called_once_with(
+            "http://kernel.test",
+            dispatch_id="td_1",
+        )
+
+    def test_finish_kernel_dispatch_completes_and_clears_active_state(self):
+        cli = _make_cli()
+        cli._kernel_active_run_id = "run_1"
+        cli._kernel_active_dispatch_id = "td_1"
+        cli._kernel_current_step_id = "step_1"
+
+        with patch.object(cli, "_kernel_url_from_config", return_value="http://kernel.test"), \
+             patch("cli.complete_thinker_dispatch") as mock_complete, \
+             patch("cli.fail_thinker_dispatch") as mock_fail:
+            finished = cli._finish_kernel_dispatch({
+                "final_response": "done",
+                "failed": False,
+                "interrupted": False,
+            })
+
+        assert finished is True
+        mock_complete.assert_called_once_with(
+            "http://kernel.test",
+            dispatch_id="td_1",
+            session_status="running",
+        )
+        mock_fail.assert_not_called()
+        assert cli._kernel_active_run_id == ""
+        assert cli._kernel_active_dispatch_id == ""
+        assert cli._kernel_current_step_id == ""
+
+    def test_finish_kernel_dispatch_marks_interrupted_as_failed(self):
+        cli = _make_cli()
+        cli._kernel_active_dispatch_id = "td_2"
+
+        with patch.object(cli, "_kernel_url_from_config", return_value="http://kernel.test"), \
+             patch("cli.complete_thinker_dispatch") as mock_complete, \
+             patch("cli.fail_thinker_dispatch") as mock_fail:
+            cli._finish_kernel_dispatch({
+                "interrupted": True,
+                "interrupt_message": "new request",
+            })
+
+        mock_complete.assert_not_called()
+        mock_fail.assert_called_once_with(
+            "http://kernel.test",
+            dispatch_id="td_2",
+            error="new request",
+            session_status="running",
+        )
+
+    def test_tool_start_callback_reports_tool_started(self):
+        cli = _make_cli()
+        cli._kernel_active_run_id = "run_1"
+
+        with patch.object(cli, "_kernel_submit_event", return_value=True) as mock_submit:
+            cli._cli_tool_start_callback("call_1", "web.search", {"q": "kernel"})
+
+        mock_submit.assert_called_once_with(
+            "ToolStarted",
+            {
+                "action_id": "call_1",
+                "step_id": "run_1",
+                "tool": "web.search",
+                "input_summary": '{"q": "kernel"}',
+                "runtime_refs": {
+                    "tool_call_id": "call_1",
+                },
+            },
+            run_id="run_1",
+        )
+
+    def test_tool_start_callback_prefers_in_progress_todo_step_id(self):
+        cli = _make_cli()
+        cli._kernel_active_run_id = "run_1"
+        cli.agent = SimpleNamespace(
+            _todo_store=SimpleNamespace(
+                read=lambda: [
+                    {"id": "step_todo_1", "content": "inspect repo", "status": "in_progress"},
+                ]
+            )
+        )
+
+        with patch.object(cli, "_kernel_submit_event", return_value=True) as mock_submit:
+            cli._cli_tool_start_callback("call_1", "web.search", {"q": "kernel"})
+
+        mock_submit.assert_called_once_with(
+            "ToolStarted",
+            {
+                "action_id": "call_1",
+                "step_id": "step_todo_1",
+                "tool": "web.search",
+                "input_summary": '{"q": "kernel"}',
+                "runtime_refs": {
+                    "tool_call_id": "call_1",
+                },
+            },
+            run_id="run_1",
+        )
+
+    def test_tool_complete_callback_reports_tool_completed(self):
+        cli = _make_cli()
+        cli._kernel_active_run_id = "run_1"
+
+        with patch.object(cli, "_kernel_submit_event", return_value=True) as mock_submit:
+            cli._cli_tool_complete_callback(
+                "call_1",
+                "web.search",
+                {"q": "kernel"},
+                "found relevant results",
+            )
+
+        mock_submit.assert_called_once_with(
+            "ToolCompleted",
+            {
+                "action_id": "call_1",
+                "step_id": "run_1",
+                "output_summary": "found relevant results",
+                "runtime_refs": {
+                    "tool_call_id": "call_1",
+                },
+            },
+            run_id="run_1",
+        )
+
+    def test_tool_complete_callback_reports_tool_failed(self):
+        cli = _make_cli()
+        cli._kernel_active_run_id = "run_1"
+
+        with patch("agent.display._detect_tool_failure", return_value=(True, "")), \
+             patch.object(cli, "_kernel_submit_event", return_value=True) as mock_submit:
+            cli._cli_tool_complete_callback(
+                "call_1",
+                "browser.open",
+                {"url": "https://example.com"},
+                "timed out",
+            )
+
+        mock_submit.assert_called_once_with(
+            "ToolFailed",
+            {
+                "action_id": "call_1",
+                "step_id": "run_1",
+                "error": "timed out",
+                "runtime_refs": {
+                    "tool_call_id": "call_1",
+                },
+            },
+            run_id="run_1",
+        )
+
+    def test_reasoning_callback_reports_reasoning_summary(self):
+        cli = _make_cli()
+        cli._kernel_active_run_id = "run_1"
+        cli._kernel_reasoning_last_sent = ""
+        cli._kernel_reasoning_last_sent_at = 0.0
+
+        with patch.object(cli, "_kernel_url_from_config", return_value="http://kernel.test"), \
+             patch.object(cli, "_kernel_submit_event", return_value=True) as mock_submit:
+            callback = cli._build_reasoning_callback()
+            assert callback is not None
+            callback("  I'll inspect the repo first.  ")
+
+        mock_submit.assert_called_once()
+        args, kwargs = mock_submit.call_args
+        assert args[0] == "ReasoningSummary"
+        payload = args[1]
+        assert kwargs["run_id"] == "run_1"
+        assert payload["summary"] == "I'll inspect the repo first."
+        assert payload["reasoning_id"].startswith("reason_")
+
+    def test_kernel_submit_turn_result_reports_completed_terminal_events(self):
+        cli = _make_cli()
+        cli._kernel_session_id = "ks_1"
+        cli._kernel_active_run_id = "run_1"
+
+        with patch.object(cli, "_kernel_submit_event", return_value=True) as mock_submit:
+            cli._kernel_submit_turn_result({
+                "final_response": "done",
+                "failed": False,
+                "interrupted": False,
+                "error": "",
+            })
+
+        mock_submit.assert_has_calls([
+            call(
+                "RawResultAvailable",
+                {
+                    "result_id": "run_1",
+                    "ref": "run_1",
+                    "status": "completed",
+                    "summary": "done",
+                    "error": "",
+                },
+                run_id="run_1",
+            ),
+            call(
+                "TaskCompleted",
+                {"step_id": "run_1"},
+                run_id="run_1",
+            ),
+        ])
+
+    def test_kernel_submit_turn_result_prefers_in_progress_todo_step_id(self):
+        cli = _make_cli()
+        cli._kernel_session_id = "ks_1"
+        cli._kernel_active_run_id = "run_1"
+        cli.agent = SimpleNamespace(
+            _todo_store=SimpleNamespace(
+                read=lambda: [
+                    {"id": "step_todo_9", "content": "write tests", "status": "in_progress"},
+                ]
+            )
+        )
+
+        with patch.object(cli, "_kernel_submit_event", return_value=True) as mock_submit:
+            cli._kernel_submit_turn_result({
+                "final_response": "done",
+                "failed": False,
+                "interrupted": False,
+                "error": "",
+            })
+
+        mock_submit.assert_has_calls([
+            call(
+                "RawResultAvailable",
+                {
+                    "result_id": "run_1",
+                    "ref": "run_1",
+                    "status": "completed",
+                    "summary": "done",
+                    "error": "",
+                },
+                run_id="run_1",
+            ),
+            call(
+                "TaskCompleted",
+                {"step_id": "step_todo_9"},
+                run_id="run_1",
+            ),
+        ])
+
+    def test_kernel_submit_turn_result_reports_interrupted_task_failed(self):
+        cli = _make_cli()
+        cli._kernel_session_id = "ks_1"
+        cli._kernel_active_run_id = "run_1"
+
+        with patch.object(cli, "_kernel_submit_event", return_value=True) as mock_submit:
+            cli._kernel_submit_turn_result({
+                "final_response": "",
+                "failed": False,
+                "interrupted": True,
+                "interrupt_message": "redirected by user",
+                "error": "",
+            })
+
+        mock_submit.assert_has_calls([
+            call(
+                "RawResultAvailable",
+                {
+                    "result_id": "run_1",
+                    "ref": "run_1",
+                    "status": "interrupted",
+                    "summary": "",
+                    "error": "",
+                },
+                run_id="run_1",
+            ),
+            call(
+                "TaskFailed",
+                {"step_id": "run_1", "error": "redirected by user"},
+                run_id="run_1",
+            ),
+        ])
+
+
+class TestKernelDispatchConsumption:
+    def test_chat_returns_kernel_response_without_initializing_agent(self):
+        cli = _make_cli()
+        cli._ensure_runtime_credentials = MagicMock(return_value=True)
+        cli._begin_kernel_turn = MagicMock(
+            side_effect=lambda _msg: setattr(
+                cli,
+                "_current_turn_kernel_dispatch",
+                {
+                    "action": "respond_from_kernel",
+                    "requires_thinker": False,
+                    "kernel_response": "当前任务进行到第 2 步",
+                },
+            )
+        )
+        cli._init_agent = MagicMock()
+
+        with patch("cli._cprint") as mock_cprint:
+            response = cli.chat("现在进度如何")
+
+        assert response == "当前任务进行到第 2 步"
+        cli._init_agent.assert_not_called()
+        assert mock_cprint.call_count <= 1
+
+    def test_chat_passes_resume_context_as_system_message(self):
+        cli = _make_cli()
+        cli._ensure_runtime_credentials = MagicMock(return_value=True)
+        cli._active_agent_route_signature = "sig"
+        cli._begin_kernel_turn = MagicMock(
+            side_effect=lambda _msg: setattr(
+                cli,
+                "_current_turn_kernel_dispatch",
+                {
+                    "action": "interrupt_and_replan",
+                    "requires_thinker": True,
+                    "resume_context": {
+                        "task_id": "task_9",
+                        "goal": "finish the report",
+                        "current_step": "step_2",
+                        "current_step_name": "write summary",
+                    },
+                },
+            )
+        )
+        cli._resolve_turn_agent_config = MagicMock(
+            return_value={
+                "signature": "sig",
+                "model": "demo-model",
+                "runtime": {},
+                "request_overrides": None,
+            }
+        )
+        cli._init_agent = MagicMock(return_value=True)
+        cli._reset_stream_state = MagicMock()
+        cli._flush_stream = MagicMock()
+        cli._flush_credit_notices = MagicMock()
+        cli._invalidate = MagicMock()
+        cli._kernel_submit_turn_result = MagicMock()
+        cli._complete_kernel_run = MagicMock()
+        cli._voice_speak_response_async = MagicMock()
+        cli._scrollback_box_width = MagicMock(return_value=80)
+        cli.agent = MagicMock()
+        cli.agent.run_conversation.return_value = {
+            "final_response": "done",
+            "messages": [{"role": "assistant", "content": "done"}],
+            "completed": True,
+            "failed": False,
+            "partial": False,
+            "interrupted": False,
+            "response_previewed": False,
+        }
+
+        with patch("cli.ChatConsole") as mock_console, \
+             patch("cli.Panel", MagicMock()), \
+             patch("cli._render_final_assistant_content", return_value="done"), \
+             patch("cli.rich_box", SimpleNamespace(HORIZONTALS=object())), \
+             patch("cli.cleanup_stale_async_clients", create=True), \
+             patch("cli.time.sleep", return_value=None), \
+             patch("cli.sys.stdout.flush", return_value=None):
+            mock_console.return_value.print = MagicMock()
+            response = cli.chat("继续刚才的任务")
+
+        assert response == "done"
+        _, kwargs = cli.agent.run_conversation.call_args
+        assert kwargs["system_message"].startswith("[Kernel resume context]")
+        assert "task_id=task_9" in kwargs["system_message"]
+        assert "goal=finish the report" in kwargs["system_message"]
 
 
 class TestPromptToolkitTerminalCompatibility:

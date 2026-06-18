@@ -29,6 +29,7 @@ import shutil
 import sys
 import json
 import re
+import httpx
 import concurrent.futures
 import base64
 import atexit
@@ -54,6 +55,12 @@ import yaml
 from hermes_cli.fallback_config import get_fallback_chain
 from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
 from hermes_cli.cli_commands_mixin import CLICommandsMixin
+from hermes_cli.kernel_dispatch import (
+    claim_thinker_dispatch,
+    complete_thinker_dispatch,
+    fail_thinker_dispatch,
+    heartbeat_thinker_dispatch,
+)
 
 # prompt_toolkit for fixed input area TUI
 from prompt_toolkit.history import FileHistory
@@ -3457,6 +3464,15 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             timestamp_str = self.session_start.strftime("%Y%m%d_%H%M%S")
             short_uuid = uuid.uuid4().hex[:6]
             self.session_id = f"{timestamp_str}_{short_uuid}"
+        self._kernel_runtime_session_id = self.session_id
+        self._kernel_session_id = ""
+        self._kernel_active_run_id = ""
+        self._kernel_active_dispatch_id = ""
+        self._kernel_current_step_id = ""
+        self._current_turn_kernel_dispatch = None
+        self._queued_kernel_dispatch = None
+        self._kernel_reasoning_last_sent = ""
+        self._kernel_reasoning_last_sent_at = 0.0
         
         # History file for persistent input recall across sessions
         self._history_file = _hermes_home / ".hermes_history"
@@ -4457,6 +4473,449 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         if self.verbose and not self.show_reasoning:
             return self._on_reasoning
         return None
+
+    @staticmethod
+    def _kernel_url_from_config() -> str:
+        try:
+            from hermes_cli.config import load_config
+            from hermes_cli.config import cfg_get
+
+            cfg = load_config()
+            url = str(cfg_get(cfg, "gateway", "kernel_url", default="") or "").strip()
+            return url.rstrip("/")
+        except Exception:
+            return ""
+
+    def _kernel_dispatch_payload(self, text: str, *, mode: str = "auto") -> dict:
+        return {
+            "text": text,
+            "runtime_session_id": self._kernel_runtime_session_id or self.session_id or "",
+            "runtime_id": "cli",
+            "runtime_type": "cli-agent",
+            "agent_id": "hermes-cli",
+            "external_source": "cli",
+            "target_session_id": self._kernel_session_id or "",
+            "mode": mode,
+        }
+
+    def _dispatch_kernel_user_message(self, text: str, *, mode: str = "auto") -> dict:
+        kernel_url = self._kernel_url_from_config()
+        if not kernel_url or not text:
+            return {}
+        try:
+            resp = httpx.post(
+                f"{kernel_url}/kms/dispatch-user-message",
+                json=self._kernel_dispatch_payload(text, mode=mode),
+                timeout=5.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            logger.warning("Kernel dispatch failed: %s", exc)
+            return {}
+
+        kernel_session_id = str(data.get("kernel_session_id") or "").strip()
+        if kernel_session_id:
+            self._kernel_session_id = kernel_session_id
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _kernel_resume_system_message(resume_context: dict | None) -> str:
+        if not isinstance(resume_context, dict) or not resume_context:
+            return ""
+        parts = []
+        task_id = str(resume_context.get("task_id") or "").strip()
+        goal = str(resume_context.get("goal") or "").strip()
+        current_step = str(resume_context.get("current_step") or "").strip()
+        current_step_name = str(resume_context.get("current_step_name") or "").strip()
+        resume_summary = str(resume_context.get("resume_summary") or "").strip()
+        last_run_id = str(resume_context.get("last_run_id") or "").strip()
+        last_interrupted_run_id = str(resume_context.get("last_interrupted_run_id") or "").strip()
+        if task_id:
+            parts.append(f"task_id={task_id}")
+        if goal:
+            parts.append(f"goal={goal}")
+        if current_step:
+            parts.append(f"current_step={current_step}")
+        if current_step_name:
+            parts.append(f"current_step_name={current_step_name}")
+        if resume_summary:
+            parts.append(f"resume_summary={resume_summary}")
+        if last_run_id:
+            parts.append(f"last_run_id={last_run_id}")
+        if last_interrupted_run_id:
+            parts.append(f"last_interrupted_run_id={last_interrupted_run_id}")
+        if not parts:
+            return ""
+        return "[Kernel resume context] " + " | ".join(parts)
+
+    def _kernel_submit_event(self, request_type: str, payload: dict, *, run_id: str = "") -> bool:
+        kernel_url = self._kernel_url_from_config()
+        kernel_session_id = self._kernel_session_id or ""
+        if not kernel_url or not kernel_session_id:
+            return False
+        try:
+            resp = httpx.post(
+                f"{kernel_url}/kms/request",
+                json={
+                    "session_id": kernel_session_id,
+                    "component": "thinker",
+                    "request_type": request_type,
+                    "payload": payload,
+                    "intent_version": 0,
+                    "run_id": run_id or self._kernel_active_run_id or "",
+                },
+                timeout=5.0,
+            )
+            if resp.status_code == 400:
+                try:
+                    detail = str(resp.json().get("detail") or "")
+                except Exception:
+                    detail = resp.text
+                if "Stale thinker run" in detail:
+                    return False
+            resp.raise_for_status()
+            return True
+        except Exception as exc:
+            logger.warning("Kernel event submit failed: %s", exc)
+            return False
+
+    @staticmethod
+    def _kernel_step_id(kernel_run_id: str, step_id: str = "") -> str:
+        resolved = str(step_id or "").strip()
+        return resolved or kernel_run_id or f"run_{uuid.uuid4().hex[:12]}"
+
+    @staticmethod
+    def _kernel_todo_step_id(todo_store: Any, *, cached_step_id: str = "") -> str:
+        cached = str(cached_step_id or "").strip()
+        if todo_store is None or not hasattr(todo_store, "read"):
+            return cached
+        try:
+            items = todo_store.read()
+        except Exception:
+            return cached
+        if not isinstance(items, list):
+            return cached
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            status = str(item.get("status") or "").strip().lower()
+            if item_id and status == "in_progress":
+                return item_id
+        return cached
+
+    def _kernel_step_id_from_agent(
+        self,
+        kernel_run_id: str,
+        *,
+        cached_step_id: str = "",
+    ) -> str:
+        agent = getattr(self, "agent", None)
+        todo_store = getattr(agent, "_todo_store", None) if agent is not None else None
+        todo_step_id = self._kernel_todo_step_id(
+            todo_store,
+            cached_step_id=cached_step_id,
+        )
+        return self._kernel_step_id(kernel_run_id, todo_step_id)
+
+    def _kernel_resolve_step_id(self, run_id: str = "") -> str:
+        kernel_run_id = str(run_id or self._kernel_active_run_id or "").strip()
+        if not kernel_run_id:
+            return ""
+        resolved = self._kernel_step_id_from_agent(
+            kernel_run_id,
+            cached_step_id=self._kernel_current_step_id,
+        )
+        self._kernel_current_step_id = resolved
+        return resolved
+
+    def _kernel_submit_turn_result(self, result: dict | None) -> None:
+        if not isinstance(result, dict) or not self._kernel_session_id or not self._kernel_active_run_id:
+            return
+        final_response = str(result.get("final_response") or "").strip()
+        summary = final_response[:200]
+        if result.get("interrupted"):
+            status = "interrupted"
+        elif result.get("failed") or result.get("error"):
+            status = "failed"
+        else:
+            status = "completed"
+        run_id = self._kernel_active_run_id
+        self._kernel_submit_event(
+            "RawResultAvailable",
+            {
+                "result_id": run_id,
+                "ref": run_id,
+                "status": status,
+                "summary": summary,
+                "error": str(result.get("error") or "")[:200],
+            },
+            run_id=run_id,
+        )
+        step_id = self._kernel_resolve_step_id(run_id)
+        if result.get("interrupted"):
+            request_type = "TaskFailed"
+            payload = {
+                "step_id": step_id,
+                "error": str(result.get("interrupt_message") or "interrupted")[:200],
+            }
+        elif result.get("failed") or result.get("error"):
+            request_type = "TaskFailed"
+            payload = {
+                "step_id": step_id,
+                "error": str(result.get("error") or "failed")[:200],
+            }
+        else:
+            request_type = "TaskCompleted"
+            payload = {"step_id": step_id}
+        self._kernel_submit_event(request_type, payload, run_id=run_id)
+
+    def _claim_kernel_dispatch(self) -> None:
+        kernel_url = self._kernel_url_from_config()
+        dispatch_id = self._kernel_active_dispatch_id or ""
+        if not kernel_url or not dispatch_id:
+            return
+        try:
+            claimed = claim_thinker_dispatch(
+                kernel_url,
+                dispatch_id=dispatch_id,
+                thinker_id="hermes-cli",
+                kernel_session_id=self._kernel_session_id or "",
+                task_id=str((self._current_turn_kernel_dispatch or {}).get("task_id") or ""),
+            )
+            if claimed:
+                self._kernel_active_dispatch_id = str(claimed.get("dispatch_id") or dispatch_id)
+                heartbeat_thinker_dispatch(
+                    kernel_url,
+                    dispatch_id=self._kernel_active_dispatch_id,
+                )
+        except Exception as exc:
+            logger.warning("Kernel thinker dispatch claim failed: %s", exc)
+
+    def _finish_kernel_dispatch(self, result: dict | None) -> bool:
+        kernel_url = self._kernel_url_from_config()
+        dispatch_id = self._kernel_active_dispatch_id or ""
+        if not kernel_url or not dispatch_id:
+            return False
+        try:
+            if isinstance(result, dict) and (
+                result.get("interrupted") or result.get("failed") or result.get("error")
+            ):
+                error = str(
+                    result.get("interrupt_message")
+                    or result.get("error")
+                    or "failed"
+                )[:200]
+                fail_thinker_dispatch(
+                    kernel_url,
+                    dispatch_id=dispatch_id,
+                    error=error,
+                    session_status="running",
+                )
+            else:
+                complete_thinker_dispatch(
+                    kernel_url,
+                    dispatch_id=dispatch_id,
+                    session_status="running",
+                )
+            self._kernel_active_run_id = ""
+            self._kernel_active_dispatch_id = ""
+            self._kernel_current_step_id = ""
+            return True
+        except Exception as exc:
+            logger.warning("Kernel thinker dispatch finish failed: %s", exc)
+            return False
+
+    def _complete_kernel_run(self) -> None:
+        kernel_url = self._kernel_url_from_config()
+        kernel_session_id = self._kernel_session_id or ""
+        kernel_run_id = self._kernel_active_run_id or ""
+        if not kernel_url or not kernel_session_id or not kernel_run_id:
+            return
+        try:
+            resp = httpx.post(
+                f"{kernel_url}/kms/complete-run",
+                json={
+                    "session_id": kernel_session_id,
+                    "run_id": kernel_run_id,
+                    "session_status": "running",
+                },
+                timeout=5.0,
+            )
+            if resp.status_code != 409:
+                resp.raise_for_status()
+                self._kernel_active_run_id = ""
+                self._kernel_active_dispatch_id = ""
+                self._kernel_current_step_id = ""
+        except Exception as exc:
+            logger.warning("Kernel complete-run failed: %s", exc)
+
+    def _refresh_kernel_runtime_session(self) -> None:
+        if not self._kernel_runtime_session_id:
+            self._kernel_runtime_session_id = self.session_id or ""
+
+    def _kernel_dispatch_for_turn(self, message: str, *, mode: str = "auto") -> dict:
+        self._refresh_kernel_runtime_session()
+        if not self._kernel_url_from_config():
+            return {}
+        data = self._dispatch_kernel_user_message(message, mode=mode)
+        self._activate_kernel_dispatch(data)
+        return data
+
+    def _activate_kernel_dispatch(self, data: dict | None) -> None:
+        if not isinstance(data, dict) or not data:
+            self._current_turn_kernel_dispatch = None
+            self._kernel_active_run_id = ""
+            self._kernel_active_dispatch_id = ""
+            self._kernel_current_step_id = ""
+            return
+        self._current_turn_kernel_dispatch = data
+        if data.get("kernel_session_id"):
+            self._kernel_session_id = str(data.get("kernel_session_id") or "")
+        self._kernel_active_run_id = str(data.get("run_id") or "")
+        self._kernel_active_dispatch_id = str(data.get("thinker_dispatch_id") or "")
+        self._kernel_current_step_id = ""
+
+    def _begin_kernel_turn(self, message: Any) -> None:
+        queued = self._queued_kernel_dispatch
+        self._queued_kernel_dispatch = None
+        if queued:
+            self._activate_kernel_dispatch(queued)
+            return
+        self._current_turn_kernel_dispatch = None
+        self._kernel_active_run_id = ""
+        self._kernel_active_dispatch_id = ""
+        self._kernel_current_step_id = ""
+        if not isinstance(message, str):
+            return
+        text = message.strip()
+        if not text:
+            return
+        self._kernel_dispatch_for_turn(text)
+
+    @staticmethod
+    def _kernel_tool_input_summary(tool_name: str, args: Any) -> str:
+        if isinstance(args, str):
+            return args[:200]
+        if not isinstance(args, dict):
+            return str(args or "")[:200]
+        try:
+            return json.dumps(args, ensure_ascii=False, default=str)[:200]
+        except Exception:
+            return str(args)[:200]
+
+    @staticmethod
+    def _kernel_tool_output_summary(result: Any) -> str:
+        if isinstance(result, str):
+            return result[:200]
+        try:
+            return json.dumps(result, ensure_ascii=False, default=str)[:200]
+        except Exception:
+            return str(result)[:200]
+
+    def _cli_tool_progress_callback(self, event_type: str, function_name: str = None, preview: str = None, function_args: dict = None, **kwargs):
+        self._on_tool_progress(
+            event_type,
+            function_name=function_name,
+            preview=preview,
+            function_args=function_args,
+            **kwargs,
+        )
+
+    def _cli_tool_start_callback(self, tool_call_id: str, function_name: str, function_args: dict):
+        if self._inline_diffs_enabled:
+            self._on_tool_start(tool_call_id, function_name, function_args)
+        run_id = self._kernel_active_run_id or ""
+        if not run_id:
+            return
+        step_id = self._kernel_resolve_step_id(run_id)
+        self._kernel_submit_event(
+            "ToolStarted",
+            {
+                "action_id": str(tool_call_id or ""),
+                "step_id": step_id,
+                "tool": str(function_name or ""),
+                "input_summary": self._kernel_tool_input_summary(function_name, function_args),
+                "runtime_refs": {
+                    "tool_call_id": str(tool_call_id or ""),
+                },
+            },
+            run_id=run_id,
+        )
+
+    def _cli_tool_complete_callback(self, tool_call_id: str, function_name: str, function_args: dict, function_result: str):
+        if self._inline_diffs_enabled:
+            self._on_tool_complete(tool_call_id, function_name, function_args, function_result)
+        run_id = self._kernel_active_run_id or ""
+        if not run_id:
+            return
+        step_id = self._kernel_resolve_step_id(run_id)
+        try:
+            from agent.display import _detect_tool_failure
+
+            is_failure, _ = _detect_tool_failure(str(function_name or ""), function_result if isinstance(function_result, str) else None)
+        except Exception:
+            is_failure = False
+        if is_failure:
+            self._kernel_submit_event(
+                "ToolFailed",
+                {
+                    "action_id": str(tool_call_id or ""),
+                    "step_id": step_id,
+                    "error": self._kernel_tool_output_summary(function_result),
+                    "runtime_refs": {
+                        "tool_call_id": str(tool_call_id or ""),
+                    },
+                },
+                run_id=run_id,
+            )
+            return
+        self._kernel_submit_event(
+            "ToolCompleted",
+            {
+                "action_id": str(tool_call_id or ""),
+                "step_id": step_id,
+                "output_summary": self._kernel_tool_output_summary(function_result),
+                "runtime_refs": {
+                    "tool_call_id": str(tool_call_id or ""),
+                },
+            },
+            run_id=run_id,
+        )
+
+    def _build_reasoning_callback(self):
+        base_callback = self._current_reasoning_callback()
+        kernel_enabled = bool(self._kernel_url_from_config())
+        if base_callback is None and not kernel_enabled:
+            return None
+
+        def _callback(text: str) -> None:
+            if base_callback is not None:
+                base_callback(text)
+            run_id = self._kernel_active_run_id or ""
+            summary = str(text or "").strip()
+            if not run_id or not summary:
+                return
+            summary = summary[:500]
+            now = time.time()
+            if (
+                summary == self._kernel_reasoning_last_sent
+                and now - self._kernel_reasoning_last_sent_at < 0.75
+            ):
+                return
+            self._kernel_reasoning_last_sent = summary
+            self._kernel_reasoning_last_sent_at = now
+            self._kernel_submit_event(
+                "ReasoningSummary",
+                {
+                    "reasoning_id": f"reason_{uuid.uuid4().hex[:12]}",
+                    "summary": summary,
+                },
+                run_id=run_id,
+            )
+
+        return _callback
 
     def _emit_reasoning_preview(self, reasoning_text: str) -> None:
         """Render a buffered reasoning preview as a single [thinking] block."""
@@ -5913,6 +6372,13 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         timestamp_str = self.session_start.strftime("%Y%m%d_%H%M%S")
         short_uuid = uuid.uuid4().hex[:6]
         self.session_id = f"{timestamp_str}_{short_uuid}"
+        self._kernel_runtime_session_id = self.session_id
+        self._kernel_session_id = ""
+        self._kernel_active_run_id = ""
+        self._kernel_active_dispatch_id = ""
+        self._kernel_current_step_id = ""
+        self._current_turn_kernel_dispatch = None
+        self._queued_kernel_dispatch = None
         self.conversation_history = []
         self._pending_title = None
         self._resumed = False
@@ -7927,7 +8393,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         self.tool_progress_mode = cycle[(idx + 1) % len(cycle)]
 
         if self.agent:
-            self.agent.reasoning_callback = self._current_reasoning_callback()
+            self.agent.reasoning_callback = self._build_reasoning_callback()
             # Keep the live agent's tool_progress_mode in sync so the
             # tool_executor rendering path reflects the new mode this turn,
             # without waiting for an agent rebuild.
@@ -9830,6 +10296,18 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         if not self._ensure_runtime_credentials():
             return None
 
+        self._begin_kernel_turn(message)
+        kernel_dispatch = self._current_turn_kernel_dispatch or {}
+        kernel_action = str(kernel_dispatch.get("action") or "").strip()
+        if kernel_action == "respond_from_kernel" or kernel_dispatch.get("requires_thinker") is False:
+            response = str(kernel_dispatch.get("kernel_response") or "")
+            if response:
+                _cprint(response)
+            return response
+        kernel_system_message = self._kernel_resume_system_message(
+            kernel_dispatch.get("resume_context")
+        )
+
         turn_route = self._resolve_turn_agent_config(message)
         if turn_route["signature"] != self._active_agent_route_signature:
             self.agent = None
@@ -9930,6 +10408,8 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         if isinstance(message, str):
             from run_agent import _sanitize_surrogates
             message = _sanitize_surrogates(message)
+
+        self._claim_kernel_dispatch()
 
         # Add user message to history
         self.conversation_history.append({"role": "user", "content": message})
@@ -10068,6 +10548,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 try:
                     result = self.agent.run_conversation(
                         user_message=agent_message,
+                        system_message=kernel_system_message or None,
                         conversation_history=self.conversation_history[:-1],  # Exclude the message we just added
                         stream_callback=stream_callback,
                         task_id=self.session_id,
@@ -10228,6 +10709,11 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
 
             # Update history with full conversation
             self.conversation_history = result.get("messages", self.conversation_history) if result else self.conversation_history
+            self._kernel_submit_turn_result(result)
+            if self._kernel_active_dispatch_id:
+                self._finish_kernel_dispatch(result)
+            else:
+                self._complete_kernel_run()
 
             # If auto-compression fired mid-turn, the agent created a new
             # continuation session and mutated self.agent.session_id. Sync
@@ -10407,6 +10893,9 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                     print(f"\n⚡ Sending {n} messages after interrupt: '{preview}'")
                 else:
                     print(f"\n⚡ Sending after interrupt: '{preview}'")
+                if isinstance(combined, str):
+                    if not self._queued_kernel_dispatch or combined != pending_message:
+                        self._queued_kernel_dispatch = self._dispatch_kernel_user_message(combined)
                 self._pending_input.put(combined)
 
             # If a /steer was left over (agent finished before another tool
@@ -11111,6 +11600,19 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 payload = (text, images) if images else text
                 if self._agent_running and not (text and _looks_like_slash_command(text)):
                     _effective_mode = self.busy_input_mode
+                    if text and not images and not self._queued_kernel_dispatch:
+                        kernel_dispatch = self._dispatch_kernel_user_message(text)
+                        kernel_action = str(kernel_dispatch.get("action") or "").strip()
+                        if kernel_action == "respond_from_kernel" or kernel_dispatch.get("requires_thinker") is False:
+                            response = str(kernel_dispatch.get("kernel_response") or "")
+                            if response:
+                                _cprint(response)
+                            event.app.current_buffer.reset(append_to_history=True)
+                            event.app.invalidate()
+                            return
+                        if kernel_action in {"interrupt_and_replan", "start_new_task"}:
+                            self._queued_kernel_dispatch = kernel_dispatch
+                            _effective_mode = "interrupt"
                     if _effective_mode == "steer":
                         # Route Enter through /steer — inject mid-run after the
                         # next tool call.  Images can't ride along (steer only
