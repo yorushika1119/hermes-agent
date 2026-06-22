@@ -91,6 +91,29 @@ def validate_kernel_glossary_answer(text: str) -> None:
         raise AssertionError(f"KMS/Kernel glossary answer missing expected roles: {text[:240]}")
 
 
+def _is_interrupt_notice(text: str) -> bool:
+    lowered = text.lower()
+    return text.strip().startswith("⚡") or "interrupting current task" in lowered
+
+
+def _clean_stream_chunk(text: str) -> str:
+    return text.replace("▉", "").strip()
+
+
+def collect_assistant_final(sent_texts: list[str], *, real_model: bool) -> str:
+    final = next((text for text in sent_texts if "FINAL:" in text), "")
+    if final:
+        return _clean_stream_chunk(final)
+    if not real_model:
+        return ""
+    chunks = [
+        _clean_stream_chunk(text)
+        for text in sent_texts
+        if not _is_interrupt_notice(text)
+    ]
+    return "".join(chunk for chunk in chunks if chunk).strip()
+
+
 class DemoAgent:
     def __init__(self, **kwargs):
         self.model = kwargs.get("model", "demo-model")
@@ -622,19 +645,10 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
             )
         else:
             assistant_ack = next(
-                (text for text in sent_texts if "Interrupting" in text or "interrupt" in text.lower()),
+                (text for text in sent_texts if _is_interrupt_notice(text)),
                 "",
             )
-            assistant_final = next(
-                (text for text in sent_texts if "FINAL:" in text),
-                "",
-            )
-            if real_model and not assistant_final:
-                assistant_final = "\n".join(
-                    text
-                    for text in sent_texts
-                    if "Interrupting" not in text and "interrupt" not in text.lower()
-                )
+            assistant_final = collect_assistant_final(sent_texts, real_model=real_model)
             if real_model:
                 validate_kernel_glossary_answer(assistant_final)
                 print("ARCHITECTURE_GLOSSARY_CHECK: passed", flush=True)

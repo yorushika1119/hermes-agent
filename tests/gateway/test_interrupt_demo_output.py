@@ -26,7 +26,7 @@ import gateway.run as gateway_run
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 from gateway.session import SessionSource, build_session_key
-from scripts.live_interrupt_demo import validate_kernel_glossary_answer
+from scripts.live_interrupt_demo import collect_assistant_final, validate_kernel_glossary_answer
 
 
 KERNEL_ROOT = Path("C:/program1/agent-state-kernel")
@@ -65,6 +65,22 @@ def test_kernel_glossary_answer_validator_rejects_wrong_kms_definition():
         validate_kernel_glossary_answer(
             "KMS means Kernel Memory System and acts as a KMS judge."
         )
+
+
+def test_collect_assistant_final_reassembles_real_model_stream_chunks():
+    final = collect_assistant_final(
+        [
+            "⚡ Interrupting current task (iteration 0/150). I'll respond shortly.",
+            "## K ▉",
+            "MS vs Kernel roles\n\nKernel is the state engine and stores the event log.",
+            "KMS is the management layer for task routing, interrupt/resume, and notification.",
+        ],
+        real_model=True,
+    )
+
+    assert "KMS vs Kernel" in final
+    assert "Interrupting current task" not in final
+    validate_kernel_glossary_answer(final)
 
 
 class _DemoAgent:
