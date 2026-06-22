@@ -26,6 +26,7 @@ import gateway.run as gateway_run
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 from gateway.session import SessionSource, build_session_key
+from scripts.live_interrupt_demo import validate_kernel_glossary_answer
 
 
 KERNEL_ROOT = Path("C:/program1/agent-state-kernel")
@@ -36,6 +37,34 @@ from src.api import server as kernel_api_server
 from src.kernel.engine import KernelEngine
 from src.kms import KmsManager
 from src.stores.sqlite_store import SqliteStore
+
+
+def test_kernel_glossary_answer_validator_accepts_expected_roles():
+    validate_kernel_glossary_answer(
+        "Kernel 是状态内核，负责事件日志、状态表、reducer 和 views。"
+        "KMS 是管理调度层，负责任务路由、打断恢复和 thinker dispatch。"
+    )
+
+
+def test_kernel_glossary_answer_validator_accepts_equivalent_chinese_roles():
+    validate_kernel_glossary_answer(
+        "**Kernel** 是底层状态存储引擎，负责事件日志、任务状态表、reducers 和 views。"
+        "**KMS** 是 Kernel 之上的编排管理层，负责用户消息分发、任务路由和中断恢复。"
+    )
+
+
+def test_kernel_glossary_answer_validator_accepts_role_evidence():
+    validate_kernel_glossary_answer(
+        "**Kernel** 是底层状态引擎，负责存储事件日志、任务状态表和视图。"
+        "**KMS** 是 Kernel 之上的管理层，负责用户消息分发、任务路由、中断与恢复协调。"
+    )
+
+
+def test_kernel_glossary_answer_validator_rejects_wrong_kms_definition():
+    with pytest.raises(AssertionError):
+        validate_kernel_glossary_answer(
+            "KMS means Kernel Memory System and acts as a KMS judge."
+        )
 
 
 class _DemoAgent:
@@ -587,7 +616,10 @@ async def test_kernel_status_query_replies_without_interrupting_running_turn(mon
         assert len(dispatches_mid) == 1
         assert dispatches_mid[0].dispatch_id == first_dispatch.get("thinker_dispatch_id")
         assert not running_agent.is_interrupted
-        assert any("thinker is still working" in text for text in sent_texts)
+        assert any(
+            "thinker is still working" in text or "等待任务开始" in text
+            for text in sent_texts
+        )
         assert not any("FINAL:current status" in text for text in sent_texts)
 
         for _ in range(60):

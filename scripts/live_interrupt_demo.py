@@ -61,6 +61,36 @@ def print_table(title: str, headers: list[str], rows: list[list[str]]) -> None:
         print("| " + " | ".join(str(cell).replace("\n", " ") for cell in row) + " |", flush=True)
 
 
+def validate_kernel_glossary_answer(text: str) -> None:
+    lowered = text.lower()
+    wrong_terms = ("kernel memory system", "kms judge", "kms as judge")
+    if any(term in lowered for term in wrong_terms):
+        raise AssertionError(f"KMS/Kernel glossary drifted into wrong term: {text[:240]}")
+
+    has_kernel_role = "kernel" in lowered and (
+        "状态内核" in text
+        or "状态存储引擎" in text
+        or "底层状态引擎" in text
+        or "底层状态" in text
+        or "事件日志" in text
+        or "state kernel" in lowered
+        or "state engine" in lowered
+    )
+    has_kms_role = "kms" in lowered and (
+        "管理调度" in text
+        or "编排管理" in text
+        or "任务路由" in text
+        or "中断与恢复" in text
+        or "中断/恢复" in text
+        or "Thinker 生命周期" in text
+        or "management layer" in lowered
+        or "orchestration" in lowered
+        or "task routing" in lowered
+    )
+    if not has_kernel_role or not has_kms_role:
+        raise AssertionError(f"KMS/Kernel glossary answer missing expected roles: {text[:240]}")
+
+
 class DemoAgent:
     def __init__(self, **kwargs):
         self.model = kwargs.get("model", "demo-model")
@@ -600,14 +630,14 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
                 "",
             )
             if real_model and not assistant_final:
-                assistant_final = next(
-                    (
-                        text
-                        for text in reversed(sent_texts)
-                        if "Interrupting" not in text and "interrupt" not in text.lower()
-                    ),
-                    "",
+                assistant_final = "\n".join(
+                    text
+                    for text in sent_texts
+                    if "Interrupting" not in text and "interrupt" not in text.lower()
                 )
+            if real_model:
+                validate_kernel_glossary_answer(assistant_final)
+                print("ARCHITECTURE_GLOSSARY_CHECK: passed", flush=True)
             print_table(
                 "SMOKE_RESULT_TABLE:",
                 ["step", "actor", "visible content / action", "run_id", "dispatch_id", "status"],
