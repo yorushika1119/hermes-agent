@@ -45,6 +45,7 @@ from collections import OrderedDict
 from contextvars import copy_context
 from pathlib import Path
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Dict, Optional, Any, List, Union
 
 # account_usage imports the OpenAI SDK chain (~230 ms). Only needed by
@@ -14374,6 +14375,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _kernel_reasoning_last_sent_at = [0.0]
         _kernel_reasoning_min_interval = 0.75
 
+        def _run_can_emit_user_visible_output() -> bool:
+            if not _run_still_current():
+                return False
+            agent = agent_holder[0] if agent_holder else None
+            if agent is not None and getattr(agent, "is_interrupted", False):
+                return False
+            return True
+
         # Bridge sync step_callback → async hooks.emit for agent:step events
         _loop_for_step = asyncio.get_running_loop()
         _hooks_ref = self.hooks
@@ -14685,14 +14694,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         )
                         if _want_stream_deltas:
                             def _stream_delta_cb(text: str) -> None:
-                                if _run_still_current():
+                                if _run_can_emit_user_visible_output():
                                     _stream_consumer.on_delta(text)
                         stream_consumer_holder[0] = _stream_consumer
                 except Exception as _sc_err:
                     logger.debug("Could not set up stream consumer: %s", _sc_err)
 
             def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
-                if not _run_still_current():
+                if not _run_can_emit_user_visible_output():
                     return
                 if _stream_consumer is not None:
                     if already_streamed:
@@ -16283,6 +16292,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _content_delivered,
                 )
                 response["already_sent"] = True
+                _sc_msg_id = getattr(_sc, "message_id", None) if _sc is not None else None
+                if _sc_msg_id:
+                    try:
+                        await self._record_kernel_conversation_ref(
+                            kernel_dispatch,
+                            send_result=SimpleNamespace(message_id=str(_sc_msg_id)),
+                            text_summary=_final,
+                            source="gateway_streamed_reply",
+                        )
+                    except Exception as exc:
+                        logger.debug("Kernel streamed conversation ref record failed: %s", exc)
             elif not _is_empty_sentinel and _transformed and _sc is not None:
                 # Plugin hooks transformed the response after streaming — edit the
                 # existing streamed message instead of sending a duplicate.
@@ -16296,6 +16316,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             finalize=True,
                         )
                         response["already_sent"] = True
+                        try:
+                            await self._record_kernel_conversation_ref(
+                                kernel_dispatch,
+                                send_result=SimpleNamespace(message_id=str(_sc_msg_id)),
+                                text_summary=response["final_response"],
+                                source="gateway_streamed_reply",
+                            )
+                        except Exception as exc:
+                            logger.debug("Kernel streamed conversation ref record failed: %s", exc)
                         logger.info(
                             "Edited streamed message %s for session %s to include plugin-transformed content.",
                             _sc_msg_id, session_key or "?",

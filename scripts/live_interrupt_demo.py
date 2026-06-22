@@ -438,11 +438,14 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
 
         if real_model:
             first_text = (
-                "请先在终端执行 `Start-Sleep -Seconds 15`，"
-                "然后再用一句话总结当前目录下 agent-state-kernel 的职责。"
-                "不要先给最终答案，先执行工具。"
+                "请先调用终端工具执行 `sleep 15`，"
+                "工具完成前不要解释也不要给最终答案；"
+                "工具完成后再用一句话总结当前目录下 agent-state-kernel 的职责。"
             )
-            second_text = "现在中断刚才的任务，直接回答：KMS 和 Kernel 的职责差异是什么？"
+            second_text = (
+                "现在停止并忽略上一个 sleep 任务，不要再执行任何工具，"
+                "直接回答：KMS 和 Kernel 的职责差异是什么？"
+            )
             second_delay = 1.5
         else:
             first_text = "first long task"
@@ -520,6 +523,9 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
 
         thinker = await engine.get_thinker_view(kernel_session_id)
         dispatches = await store.list_thinker_dispatches(kernel_session_id=kernel_session_id)
+        conversation_refs = await store.list_task_conversation_refs(
+            kernel_session_id=kernel_session_id,
+        )
         print("RUNNER_ACTIVE_RUN_MAP:", dict(runner._kernel_active_run_ids), flush=True)
         print("KERNEL_SESSION:", kernel_session_id, flush=True)
         print("ACTIVE_RUN_AFTER_DONE:", thinker["cancellation"]["active_run_id"], flush=True)
@@ -530,10 +536,23 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
                 f"claimed_by={item.claimed_by}",
                 flush=True,
             )
+        print("TASK_CONVERSATION_REFS:", flush=True)
+        for ref in conversation_refs:
+            print(
+                f"  {ref.role} source={ref.source} message_ref_id={ref.message_ref_id} "
+                f"summary={ref.text_summary[:80]}",
+                flush=True,
+            )
 
         dispatch_by_run = {item.run_id: item for item in dispatches}
         first_dispatch_row = dispatch_by_run.get(first_dispatch.get("run_id", ""))
         second_dispatch_row = dispatch_by_run.get(second_dispatch.get("run_id", ""))
+        assistant_message_refs = [
+            ref for ref in conversation_refs
+            if ref.role == "assistant" and ref.message_ref_id
+        ]
+        if not assistant_message_refs:
+            raise AssertionError("assistant final reply message_ref_id was not recorded")
         if scenario == "kernel-status":
             status_reply = next(
                 (
