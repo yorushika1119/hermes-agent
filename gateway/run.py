@@ -3825,10 +3825,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     session_status="running",
                 )
             else:
+                response_summary = ""
+                if isinstance(result, dict):
+                    response_summary = str(result.get("final_response") or "")[:500]
+                runtime_refs = {"runtime_session_id": session_key} if session_key else None
                 await async_complete_thinker_dispatch(
                     kernel_url,
                     dispatch_id=dispatch_id,
                     session_status="running",
+                    response_summary=response_summary,
+                    runtime_refs=runtime_refs,
                 )
             if self._kernel_active_run_ids.get(session_key) == kernel_run_id:
                 self._kernel_active_run_ids.pop(session_key, None)

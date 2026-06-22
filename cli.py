@@ -4714,10 +4714,20 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                     session_status="running",
                 )
             else:
+                response_summary = ""
+                if isinstance(result, dict):
+                    response_summary = str(result.get("final_response") or "")[:500]
+                runtime_session_id = self._kernel_runtime_session_id or self.session_id or ""
                 complete_thinker_dispatch(
                     kernel_url,
                     dispatch_id=dispatch_id,
                     session_status="running",
+                    response_summary=response_summary,
+                    runtime_refs=(
+                        {"runtime_session_id": runtime_session_id}
+                        if runtime_session_id
+                        else None
+                    ),
                 )
             self._kernel_active_run_id = ""
             self._kernel_active_dispatch_id = ""

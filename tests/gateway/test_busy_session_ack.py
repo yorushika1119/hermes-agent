@@ -1045,6 +1045,8 @@ class TestKernelRunReporting:
             "http://kernel.local",
             dispatch_id="td_1",
             session_status="running",
+            response_summary="done",
+            runtime_refs={"runtime_session_id": "session-key"},
         )
         fail.assert_not_awaited()
         assert "session-key" not in runner._kernel_active_run_ids

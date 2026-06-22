@@ -24,6 +24,20 @@ def _claim_payload(
     }
 
 
+def _complete_payload(
+    *,
+    session_status: str,
+    response_summary: str = "",
+    runtime_refs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"session_status": session_status}
+    if response_summary:
+        payload["response_summary"] = response_summary
+    if runtime_refs:
+        payload["runtime_refs"] = runtime_refs
+    return payload
+
+
 async def async_claim_thinker_dispatch(
     kernel_url: str,
     *,
@@ -73,6 +87,8 @@ async def async_complete_thinker_dispatch(
     *,
     dispatch_id: str,
     session_status: str = "running",
+    response_summary: str = "",
+    runtime_refs: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     kernel_url = _base_url(kernel_url)
     if not kernel_url or not dispatch_id:
@@ -80,7 +96,11 @@ async def async_complete_thinker_dispatch(
     async with httpx.AsyncClient(timeout=5.0) as client:
         resp = await client.post(
             f"{kernel_url}/kms/thinker/dispatches/{dispatch_id}/complete",
-            json={"session_status": session_status},
+            json=_complete_payload(
+                session_status=session_status,
+                response_summary=response_summary,
+                runtime_refs=runtime_refs,
+            ),
         )
     if resp.status_code == 409:
         return None
@@ -160,13 +180,19 @@ def complete_thinker_dispatch(
     *,
     dispatch_id: str,
     session_status: str = "running",
+    response_summary: str = "",
+    runtime_refs: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     kernel_url = _base_url(kernel_url)
     if not kernel_url or not dispatch_id:
         return None
     resp = httpx.post(
         f"{kernel_url}/kms/thinker/dispatches/{dispatch_id}/complete",
-        json={"session_status": session_status},
+        json=_complete_payload(
+            session_status=session_status,
+            response_summary=response_summary,
+            runtime_refs=runtime_refs,
+        ),
         timeout=5.0,
     )
     if resp.status_code == 409:

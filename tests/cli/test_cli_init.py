@@ -308,6 +308,7 @@ class TestKernelEventBridge:
 
     def test_finish_kernel_dispatch_completes_and_clears_active_state(self):
         cli = _make_cli()
+        cli._kernel_runtime_session_id = "runtime_session_1"
         cli._kernel_active_run_id = "run_1"
         cli._kernel_active_dispatch_id = "td_1"
         cli._kernel_current_step_id = "step_1"
@@ -326,6 +327,8 @@ class TestKernelEventBridge:
             "http://kernel.test",
             dispatch_id="td_1",
             session_status="running",
+            response_summary="done",
+            runtime_refs={"runtime_session_id": "runtime_session_1"},
         )
         mock_fail.assert_not_called()
         assert cli._kernel_active_run_id == ""
