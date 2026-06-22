@@ -1079,6 +1079,59 @@ class TestKernelRunReporting:
             session_status="running",
         )
 
+    @pytest.mark.asyncio
+    async def test_post_delivery_callback_records_gateway_reply_ref(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._load_kernel_url = lambda: "http://kernel.local"
+        adapter = _make_adapter()
+        callbacks = {}
+
+        def register_post_delivery_callback(session_key, callback, *, generation=None):
+            callbacks["session_key"] = session_key
+            callbacks["callback"] = callback
+            callbacks["generation"] = generation
+
+        adapter.register_post_delivery_callback = register_post_delivery_callback
+        source = _make_event().source
+        runner.adapters = {source.platform: adapter}
+
+        with patch("gateway.run.async_record_conversation_ref", new_callable=AsyncMock) as record_ref:
+            GatewayRunner._register_kernel_conversation_ref_callback(
+                runner,
+                session_key="session-key",
+                kernel_dispatch={
+                    "user_session_id": "us_1",
+                    "kernel_session_id": "ks_1",
+                    "task_id": "task_1",
+                    "run_id": "run_1",
+                    "thinker_dispatch_id": "td_1",
+                },
+                text_summary="final answer",
+                source_platform=source.platform,
+                run_generation=7,
+            )
+            await callbacks["callback"](
+                SimpleNamespace(success=True, message_id="reply_2")
+            )
+
+        assert callbacks["session_key"] == "session-key"
+        assert callbacks["generation"] == 7
+        record_ref.assert_awaited_once_with(
+            "http://kernel.local",
+            user_session_id="us_1",
+            kernel_session_id="ks_1",
+            task_id="task_1",
+            run_id="run_1",
+            role="assistant",
+            source="gateway_final_reply",
+            message_ref_id="reply_2",
+            text_summary="final answer",
+            runtime_refs={"message_id": "reply_2"},
+            metadata={"thinker_dispatch_id": "td_1"},
+        )
+
 
 class TestKernelDispatchConsumption:
     @pytest.mark.asyncio
@@ -1107,8 +1160,13 @@ class TestKernelDispatchConsumption:
                 "action": "respond_from_kernel",
                 "requires_thinker": False,
                 "kernel_response": "当前任务进行到第 2 步",
+                "user_session_id": "us_1",
+                "kernel_session_id": "ks_1",
+                "task_id": "task_1",
+                "run_id": "run_1",
             }
         )
+        runner._load_kernel_url = lambda: "http://kernel.local"
         runner._thread_metadata_for_source = lambda source, reply_anchor=None: {"reply": reply_anchor}
         runner._reply_anchor_for_event = lambda event: event.message_id
         runner._run_agent = AsyncMock()
@@ -1118,11 +1176,16 @@ class TestKernelDispatchConsumption:
         event = _make_event(text="现在进度如何")
         source = event.source
         adapter = _make_adapter()
+        adapter._send_with_retry.return_value = SimpleNamespace(
+            success=True,
+            message_id="reply_1",
+        )
         runner.adapters = {source.platform: adapter}
 
         with patch("gateway.run.build_session_context", return_value={}), \
              patch("gateway.run.build_session_context_prompt", return_value="base context"), \
-             patch("gateway.run._load_gateway_config", return_value={}):
+             patch("gateway.run._load_gateway_config", return_value={}), \
+             patch("gateway.run.async_record_conversation_ref", new_callable=AsyncMock) as record_ref:
             result = await GatewayRunner._handle_message_with_agent(
                 runner,
                 event,
@@ -1135,6 +1198,19 @@ class TestKernelDispatchConsumption:
         assert result["kernel_handled"] is True
         runner._run_agent.assert_not_awaited()
         adapter._send_with_retry.assert_awaited_once()
+        record_ref.assert_awaited_once_with(
+            "http://kernel.local",
+            user_session_id="us_1",
+            kernel_session_id="ks_1",
+            task_id="task_1",
+            run_id="run_1",
+            role="assistant",
+            source="gateway_kernel_response",
+            message_ref_id="reply_1",
+            text_summary="当前任务进行到第 2 步",
+            runtime_refs={"message_id": "reply_1"},
+            metadata={"thinker_dispatch_id": ""},
+        )
 
     @pytest.mark.asyncio
     async def test_handle_message_with_agent_appends_resume_context_before_run(self):

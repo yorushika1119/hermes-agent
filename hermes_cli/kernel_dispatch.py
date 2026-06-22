@@ -131,6 +131,44 @@ async def async_fail_thinker_dispatch(
     return data if isinstance(data, dict) else None
 
 
+async def async_record_conversation_ref(
+    kernel_url: str,
+    *,
+    user_session_id: str = "",
+    kernel_session_id: str = "",
+    task_id: str = "",
+    run_id: str = "",
+    role: str = "assistant",
+    source: str = "hermes_reply",
+    message_ref_id: str = "",
+    text_summary: str = "",
+    runtime_refs: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    kernel_url = _base_url(kernel_url)
+    if not kernel_url or not (message_ref_id or text_summary):
+        return None
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.post(
+            f"{kernel_url}/kms/conversation-refs",
+            json={
+                "user_session_id": user_session_id,
+                "kernel_session_id": kernel_session_id,
+                "task_id": task_id,
+                "run_id": run_id,
+                "role": role,
+                "source": source,
+                "message_ref_id": message_ref_id,
+                "text_summary": text_summary,
+                "runtime_refs": runtime_refs or {},
+                "metadata": metadata or {},
+            },
+        )
+    resp.raise_for_status()
+    data = resp.json()
+    return data if isinstance(data, dict) else None
+
+
 def claim_thinker_dispatch(
     kernel_url: str,
     *,

@@ -63,6 +63,7 @@ from hermes_cli.kernel_dispatch import (
     async_complete_thinker_dispatch,
     async_fail_thinker_dispatch,
     async_heartbeat_thinker_dispatch,
+    async_record_conversation_ref,
 )
 from hermes_cli.fallback_config import get_fallback_chain
 
@@ -3847,6 +3848,73 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 dispatch_id,
                 exc,
             )
+
+    async def _record_kernel_conversation_ref(
+        self,
+        kernel_dispatch: dict,
+        *,
+        send_result: Any,
+        text_summary: str,
+        source: str,
+    ) -> None:
+        if not str(kernel_dispatch.get("kernel_session_id") or "").strip():
+            return
+        message_ref_id = str(getattr(send_result, "message_id", "") or "").strip()
+        if not message_ref_id:
+            return
+        kernel_url = self._load_kernel_url()
+        if not kernel_url:
+            return
+        await async_record_conversation_ref(
+            kernel_url,
+            user_session_id=str(kernel_dispatch.get("user_session_id") or ""),
+            kernel_session_id=str(kernel_dispatch.get("kernel_session_id") or ""),
+            task_id=str(kernel_dispatch.get("task_id") or ""),
+            run_id=str(kernel_dispatch.get("run_id") or ""),
+            role="assistant",
+            source=source,
+            message_ref_id=message_ref_id,
+            text_summary=str(text_summary or "")[:500],
+            runtime_refs={"message_id": message_ref_id},
+            metadata={
+                "thinker_dispatch_id": str(
+                    kernel_dispatch.get("thinker_dispatch_id") or ""
+                ),
+            },
+        )
+
+    def _register_kernel_conversation_ref_callback(
+        self,
+        *,
+        session_key: str,
+        kernel_dispatch: dict,
+        text_summary: str,
+        source_platform: Any,
+        run_generation: int | None = None,
+    ) -> None:
+        if not session_key or not isinstance(kernel_dispatch, dict):
+            return
+        if not str(kernel_dispatch.get("kernel_session_id") or "").strip():
+            return
+        adapter = self.adapters.get(source_platform)
+        if adapter is None:
+            return
+        if not hasattr(adapter, "register_post_delivery_callback"):
+            return
+
+        async def _record(send_result=None):
+            await self._record_kernel_conversation_ref(
+                kernel_dispatch,
+                send_result=send_result,
+                text_summary=text_summary,
+                source="gateway_final_reply",
+            )
+
+        adapter.register_post_delivery_callback(
+            session_key,
+            _record,
+            generation=run_generation,
+        )
 
     async def _complete_kernel_run(
         self,
@@ -9009,7 +9077,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             adapter = self.adapters.get(source.platform)
             if adapter and response:
                 reply_anchor = self._reply_anchor_for_event(event)
-                await adapter._send_with_retry(
+                send_result = await adapter._send_with_retry(
                     chat_id=source.chat_id,
                     content=response,
                     reply_to=(
@@ -9021,6 +9089,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     ),
                     metadata=self._thread_metadata_for_source(source, reply_anchor),
                 )
+                try:
+                    await self._record_kernel_conversation_ref(
+                        kernel_decision,
+                        send_result=send_result,
+                        text_summary=response,
+                        source="gateway_kernel_response",
+                    )
+                except Exception as exc:
+                    logger.debug("Kernel conversation ref record failed: %s", exc)
             return self._kernel_response_only_result(kernel_decision)
 
         resume_note = self._kernel_resume_system_message(kernel_decision.get("resume_context"))
@@ -9444,6 +9521,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         logger.debug("trailing footer send failed: %s", _e)
                 return None
 
+            self._register_kernel_conversation_ref_callback(
+                session_key=_quick_key,
+                kernel_dispatch=kernel_decision,
+                text_summary=response,
+                source_platform=source.platform,
+                run_generation=run_generation,
+            )
             return response
             
         except Exception as e:

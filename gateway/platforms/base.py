@@ -36,6 +36,23 @@ _TELEGRAM_VOICE_EXTS = frozenset({'.ogg', '.opus'})
 _POST_DELIVERY_CALLBACK_TIMEOUT_SECONDS = 30.0
 
 
+def _invoke_post_delivery_callback(callback, send_result=None):
+    if send_result is None:
+        return callback()
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return callback()
+    accepts_arg = any(
+        param.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        for param in sig.parameters.values()
+    )
+    if accepts_arg:
+        return callback(send_result)
+    return callback()
+
+
 def _platform_name(platform) -> str:
     """Normalize a Platform enum / raw string into a lowercase name."""
     value = getattr(platform, "value", platform)
@@ -3231,15 +3248,28 @@ class BasePlatformAdapter(ABC):
                 _prev = existing_cb
                 _new = callback
 
-                def _chained() -> None:
+                def _chained(send_result=None):
+                    pending = []
                     try:
-                        _prev()
+                        result = _invoke_post_delivery_callback(_prev, send_result)
+                        if inspect.isawaitable(result):
+                            pending.append(result)
                     except Exception:
                         logger.debug("Post-delivery callback failed", exc_info=True)
                     try:
-                        _new()
+                        result = _invoke_post_delivery_callback(_new, send_result)
+                        if inspect.isawaitable(result):
+                            pending.append(result)
                     except Exception:
                         logger.debug("Post-delivery callback failed", exc_info=True)
+                    if not pending:
+                        return None
+
+                    async def _await_pending():
+                        for item in pending:
+                            await item
+
+                    return _await_pending()
 
                 callback = _chained
 
@@ -4060,11 +4090,13 @@ class BasePlatformAdapter(ABC):
         # Track delivery outcomes for the processing-complete hook
         delivery_attempted = False
         delivery_succeeded = False
+        last_delivery_result = None
 
         def _record_delivery(result):
-            nonlocal delivery_attempted, delivery_succeeded
+            nonlocal delivery_attempted, delivery_succeeded, last_delivery_result
             if result is None:
                 return
+            last_delivery_result = result
             delivery_attempted = True
             if getattr(result, "success", False):
                 delivery_succeeded = True
@@ -4516,7 +4548,10 @@ class BasePlatformAdapter(ABC):
                 _post_cb = getattr(self, "_post_delivery_callbacks", {}).pop(session_key, None)
             if callable(_post_cb):
                 try:
-                    _post_result = _post_cb()
+                    _post_result = _invoke_post_delivery_callback(
+                        _post_cb,
+                        last_delivery_result,
+                    )
                     if inspect.isawaitable(_post_result):
                         await asyncio.wait_for(
                             _post_result,

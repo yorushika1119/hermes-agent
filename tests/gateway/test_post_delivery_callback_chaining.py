@@ -111,3 +111,24 @@ class TestPostDeliveryCallbackChaining:
     def test_non_callable_is_noop(self, adapter):
         adapter.register_post_delivery_callback("s", "not-callable")  # type: ignore[arg-type]
         assert adapter._post_delivery_callbacks == {}
+
+    def test_callback_can_receive_send_result(self, adapter):
+        seen = []
+        adapter.register_post_delivery_callback(
+            "s",
+            lambda send_result: seen.append(send_result.message_id),
+        )
+        cb = adapter.pop_post_delivery_callback("s")
+        cb(SendResult(success=True, message_id="reply-1"))
+        assert seen == ["reply-1"]
+
+    def test_chained_callbacks_can_mix_no_arg_and_send_result(self, adapter):
+        seen = []
+        adapter.register_post_delivery_callback("s", lambda: seen.append("plain"))
+        adapter.register_post_delivery_callback(
+            "s",
+            lambda send_result: seen.append(send_result.message_id),
+        )
+        cb = adapter.pop_post_delivery_callback("s")
+        cb(SendResult(success=True, message_id="reply-2"))
+        assert seen == ["plain", "reply-2"]
