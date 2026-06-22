@@ -1,5 +1,6 @@
 """Tests for gateway proxy mode — forwarding messages to a remote API server."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -91,6 +92,50 @@ def _patch_aiohttp(session):
         "aiohttp.ClientSession",
         return_value=session,
     )
+
+
+class _ProxyStreamAdapter:
+    SUPPORTS_MESSAGE_EDITING = True
+    MAX_MESSAGE_LENGTH = 4096
+
+    def __init__(self):
+        self.sent = []
+        self.edits = []
+        self.send_typing = AsyncMock()
+
+    def truncate_message(self, text, _limit, len_fn=len):
+        return [text]
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        self.sent.append(
+            {
+                "chat_id": chat_id,
+                "content": content,
+                "reply_to": reply_to,
+                "metadata": metadata,
+            }
+        )
+        return SimpleNamespace(success=True, message_id="proxy-stream-msg")
+
+    async def edit_message(
+        self,
+        chat_id,
+        message_id,
+        content,
+        *,
+        finalize=False,
+        metadata=None,
+    ):
+        self.edits.append(
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "content": content,
+                "finalize": finalize,
+                "metadata": metadata,
+            }
+        )
+        return SimpleNamespace(success=True, message_id=message_id)
 
 
 class TestGetProxyUrl:
@@ -485,6 +530,60 @@ class TestRunAgentViaProxy:
         assert result["session_id"] == "sess-123"
 
     @pytest.mark.asyncio
+    async def test_streamed_proxy_reply_marks_sent_and_records_conversation_ref(self, monkeypatch):
+        monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+        monkeypatch.delenv("GATEWAY_PROXY_KEY", raising=False)
+        runner = _make_runner()
+        runner.config.streaming = StreamingConfig(
+            enabled=True,
+            transport="edit",
+            edit_interval=0.01,
+            buffer_threshold=1,
+            cursor="",
+        )
+        source = _make_source()
+        adapter = _ProxyStreamAdapter()
+        runner.adapters[source.platform] = adapter
+        runner._record_kernel_conversation_ref = AsyncMock()
+
+        resp = _FakeSSEResponse(
+            status=200,
+            sse_chunks=[
+                'data: {"choices":[{"delta":{"content":"proxy"}}]}\n\n',
+                'data: {"choices":[{"delta":{"content":" answer"}}]}\n\n',
+                "data: [DONE]\n\n",
+            ],
+        )
+        session = _FakeSession(resp)
+        kernel_dispatch = {
+            "user_session_id": "us_proxy",
+            "kernel_session_id": "ks_proxy",
+            "task_id": "task_proxy",
+            "run_id": "run_proxy",
+        }
+
+        with patch("gateway.run._load_gateway_config", return_value={}):
+            with _patch_aiohttp(session):
+                with patch("aiohttp.ClientTimeout"):
+                    result = await runner._run_agent_via_proxy(
+                        message="hi",
+                        context_prompt="",
+                        history=[],
+                        source=source,
+                        session_id="sess-123",
+                        kernel_dispatch=kernel_dispatch,
+                    )
+
+        assert result["final_response"] == "proxy answer"
+        assert result["already_sent"] is True
+        assert result["response_previewed"] is True
+        assert result["stream_message_id"] == "proxy-stream-msg"
+        runner._record_kernel_conversation_ref.assert_awaited_once()
+        assert runner._record_kernel_conversation_ref.await_args.args[0] is kernel_dispatch
+        assert runner._record_kernel_conversation_ref.await_args.kwargs["source"] == "gateway_proxy_streamed_reply"
+        assert runner._record_kernel_conversation_ref.await_args.kwargs["text_summary"] == "proxy answer"
+
+    @pytest.mark.asyncio
     async def test_proxy_stale_generation_returns_empty_result(self, monkeypatch):
         monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
         monkeypatch.delenv("GATEWAY_PROXY_KEY", raising=False)
@@ -517,6 +616,7 @@ class TestRunAgentViaProxy:
         assert result["final_response"] == ""
         assert result["messages"] == []
         assert result["api_calls"] == 0
+        assert result["interrupted"] is True
 
     @pytest.mark.asyncio
     async def test_no_auth_header_without_key(self, monkeypatch):

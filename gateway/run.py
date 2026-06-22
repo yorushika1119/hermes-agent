@@ -13339,6 +13339,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         session_key: str = None,
         run_generation: Optional[int] = None,
         event_message_id: Optional[str] = None,
+        kernel_dispatch: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Forward the message to a remote Hermes API server instead of
         running a local AIAgent.
@@ -13530,6 +13531,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 "history_offset": len(history),
                                 "session_id": session_id,
                                 "response_previewed": False,
+                                "interrupted": True,
+                                "interrupt_message": "stale proxy generation",
                             }
                         text = chunk.decode("utf-8", errors="replace")
                         buffer += text
@@ -13594,11 +13597,37 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "history_offset": len(history),
                 "session_id": session_id,
                 "response_previewed": False,
+                "interrupted": True,
+                "interrupt_message": "stale proxy generation",
             }
         logger.info(
             "proxy response: url=%s session=%s time=%.1fs response=%d chars",
             proxy_url, (session_id or "")[:20], _elapsed, len(full_response),
         )
+
+        stream_message_id = (
+            str(getattr(_stream_consumer, "message_id", "") or "")
+            if _stream_consumer is not None
+            else ""
+        )
+        stream_delivered = bool(
+            _stream_consumer is not None
+            and full_response
+            and (
+                getattr(_stream_consumer, "final_response_sent", False)
+                or getattr(_stream_consumer, "final_content_delivered", False)
+            )
+        )
+        if stream_delivered and stream_message_id:
+            try:
+                await self._record_kernel_conversation_ref(
+                    kernel_dispatch or {},
+                    send_result=SimpleNamespace(message_id=stream_message_id),
+                    text_summary=full_response,
+                    source="gateway_proxy_streamed_reply",
+                )
+            except Exception as exc:
+                logger.debug("Kernel proxy streamed conversation ref record failed: %s", exc)
 
         return {
             "final_response": full_response or "(No response from remote agent)",
@@ -13610,7 +13639,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             "tools": [],
             "history_offset": len(history),
             "session_id": session_id,
-            "response_previewed": _stream_consumer is not None and bool(full_response),
+            "response_previewed": stream_delivered,
+            "already_sent": stream_delivered,
+            "stream_message_id": stream_message_id,
         }
 
     # ------------------------------------------------------------------
@@ -13661,6 +13692,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_key=session_key,
                 run_generation=run_generation,
                 event_message_id=event_message_id,
+                kernel_dispatch=kernel_dispatch,
             )
             await self._submit_kernel_run_result(
                 kernel_session_id,
