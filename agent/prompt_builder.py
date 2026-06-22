@@ -140,6 +140,19 @@ HERMES_AGENT_HELP_GUIDANCE = (
     "of truth when the two differ."
 )
 
+RUNTIME_AGENT_STATE_KERNEL_GUIDANCE = (
+    "Runtime-side Agent State Kernel integration is active. Use these project "
+    "terms exactly: Kernel is the lower-level state kernel that stores event "
+    "logs, task state tables, reducers, and views. KMS is the management layer "
+    "above Kernel that handles user-message dispatch, task routing, interrupt "
+    "and resume coordination, thinker dispatch lifecycle, notifications, and "
+    "state interpretation. Thinker is the Hermes agent process that performs "
+    "model reasoning and tool execution. Talker and Observer are external "
+    "interaction or display layers. Do not describe KMS as the Kernel itself, "
+    "a memory database, or a judge unless the user explicitly provides a "
+    "different project definition."
+)
+
 MEMORY_GUIDANCE = (
     "You have persistent memory across sessions. Save durable facts using the memory "
     "tool: user preferences, environment details, tool quirks, and stable conventions. "

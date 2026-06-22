@@ -34,6 +34,7 @@ from agent.prompt_builder import (
     MEMORY_GUIDANCE,
     OPENAI_MODEL_EXECUTION_GUIDANCE,
     PLATFORM_HINTS,
+    RUNTIME_AGENT_STATE_KERNEL_GUIDANCE,
     SESSION_SEARCH_GUIDANCE,
     SKILLS_GUIDANCE,
     STEER_CHANNEL_NOTE,
@@ -42,6 +43,17 @@ from agent.prompt_builder import (
     TOOL_USE_ENFORCEMENT_MODELS,
 )
 from agent.runtime_cwd import resolve_context_cwd
+
+
+def _runtime_state_kernel_guidance_enabled() -> bool:
+    try:
+        from hermes_cli.config import cfg_get
+        from hermes_cli.config import load_config_readonly
+
+        kernel_url = cfg_get(load_config_readonly(), "gateway", "kernel_url", default="")
+        return bool(str(kernel_url or "").strip())
+    except Exception:
+        return False
 
 
 def _ra():
@@ -101,6 +113,9 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
 
     # Pointer to the hermes-agent skill + docs for user questions about Hermes itself.
     stable_parts.append(HERMES_AGENT_HELP_GUIDANCE)
+
+    if _runtime_state_kernel_guidance_enabled():
+        stable_parts.append(RUNTIME_AGENT_STATE_KERNEL_GUIDANCE)
 
     # Universal task-completion / no-fabrication guidance.  Applied to ALL
     # models regardless of tool_use_enforcement gating — the failure modes

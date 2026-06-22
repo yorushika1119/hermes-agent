@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from agent.prompt_builder import RUNTIME_AGENT_STATE_KERNEL_GUIDANCE
 from agent.system_prompt import build_system_prompt_parts
 
 
@@ -96,3 +97,23 @@ class TestCodingContextBlock:
         monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
         agent = _make_agent(valid_tool_names=[], platform="cli")
         assert "coding agent" not in _stable_prompt(agent)
+
+
+class TestRuntimeAgentStateKernelGuidance:
+    def test_injected_when_kernel_url_configured(self):
+        agent = _make_agent()
+        with patch(
+            "hermes_cli.config.load_config_readonly",
+            return_value={"gateway": {"kernel_url": "http://127.0.0.1:8765"}},
+        ):
+            stable = _stable_prompt(agent)
+
+        assert RUNTIME_AGENT_STATE_KERNEL_GUIDANCE in stable
+        assert "KMS is the management layer above Kernel" in stable
+
+    def test_absent_without_kernel_url(self):
+        agent = _make_agent()
+        with patch("hermes_cli.config.load_config_readonly", return_value={"gateway": {}}):
+            stable = _stable_prompt(agent)
+
+        assert RUNTIME_AGENT_STATE_KERNEL_GUIDANCE not in stable
