@@ -13557,7 +13557,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # ---- Proxy mode: delegate to remote API server ----
         if self._get_proxy_url():
-            return await self._run_agent_via_proxy(
+            kernel_dispatch_id = await self._claim_kernel_dispatch(
+                session_key or "",
+                kernel_dispatch,
+            )
+            result = await self._run_agent_via_proxy(
                 message=message,
                 context_prompt=context_prompt,
                 history=history,
@@ -13567,6 +13571,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 run_generation=run_generation,
                 event_message_id=event_message_id,
             )
+            await self._submit_kernel_run_result(
+                kernel_session_id,
+                kernel_run_id,
+                result,
+            )
+            await self._submit_kernel_task_terminal_event(
+                kernel_session_id,
+                kernel_run_id,
+                result,
+            )
+            if kernel_dispatch_id:
+                await self._finish_kernel_dispatch(
+                    session_key or "",
+                    kernel_dispatch_id,
+                    kernel_run_id,
+                    result,
+                )
+            else:
+                await self._complete_kernel_run(
+                    session_key or "",
+                    kernel_session_id,
+                    kernel_run_id,
+                )
+            return result
 
         kernel_dispatch_id = await self._claim_kernel_dispatch(
             session_key or "",

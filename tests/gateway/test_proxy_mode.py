@@ -21,6 +21,8 @@ def _make_runner(proxy_url=None):
     runner._session_model_overrides = {}
     runner._agent_cache = {}
     runner._agent_cache_lock = None
+    runner._kernel_active_run_ids = {}
+    runner._kernel_active_dispatch_ids = {}
     return runner
 
 
@@ -187,6 +189,11 @@ class TestRunAgentProxyDispatch:
         }
 
         runner._run_agent_via_proxy = AsyncMock(return_value=expected_result)
+        runner._claim_kernel_dispatch = AsyncMock(return_value="")
+        runner._submit_kernel_run_result = AsyncMock()
+        runner._submit_kernel_task_terminal_event = AsyncMock()
+        runner._finish_kernel_dispatch = AsyncMock()
+        runner._complete_kernel_run = AsyncMock()
 
         result = await runner._run_agent(
             message="hi",
@@ -201,6 +208,76 @@ class TestRunAgentProxyDispatch:
         assert result["final_response"] == "Hello from remote!"
         runner._run_agent_via_proxy.assert_called_once()
         assert runner._run_agent_via_proxy.call_args.kwargs["run_generation"] == 7
+        runner._complete_kernel_run.assert_awaited_once_with(
+            "test-key",
+            "",
+            "",
+        )
+
+    @pytest.mark.asyncio
+    async def test_run_agent_proxy_claims_and_finishes_kernel_dispatch(self, monkeypatch):
+        monkeypatch.setenv("GATEWAY_PROXY_URL", "http://host:8642")
+        runner = _make_runner()
+        source = _make_source()
+        result_payload = {
+            "final_response": "remote answer",
+            "messages": [],
+            "api_calls": 1,
+            "tools": [],
+            "failed": False,
+            "interrupted": False,
+        }
+
+        runner._run_agent_via_proxy = AsyncMock(return_value=result_payload)
+        runner._claim_kernel_dispatch = AsyncMock(return_value="td_proxy")
+        runner._submit_kernel_run_result = AsyncMock()
+        runner._submit_kernel_task_terminal_event = AsyncMock()
+        runner._finish_kernel_dispatch = AsyncMock()
+        runner._complete_kernel_run = AsyncMock()
+
+        result = await runner._run_agent(
+            message="hi",
+            context_prompt="",
+            history=[],
+            source=source,
+            session_id="runtime-session",
+            session_key="proxy-session-key",
+            run_generation=8,
+            kernel_dispatch={
+                "kernel_session_id": "ks_proxy",
+                "run_id": "run_proxy",
+                "task_id": "task_proxy",
+                "thinker_dispatch_id": "td_proxy",
+            },
+        )
+
+        assert result is result_payload
+        runner._claim_kernel_dispatch.assert_awaited_once_with(
+            "proxy-session-key",
+            {
+                "kernel_session_id": "ks_proxy",
+                "run_id": "run_proxy",
+                "task_id": "task_proxy",
+                "thinker_dispatch_id": "td_proxy",
+            },
+        )
+        runner._submit_kernel_run_result.assert_awaited_once_with(
+            "ks_proxy",
+            "run_proxy",
+            result_payload,
+        )
+        runner._submit_kernel_task_terminal_event.assert_awaited_once_with(
+            "ks_proxy",
+            "run_proxy",
+            result_payload,
+        )
+        runner._finish_kernel_dispatch.assert_awaited_once_with(
+            "proxy-session-key",
+            "td_proxy",
+            "run_proxy",
+            result_payload,
+        )
+        runner._complete_kernel_run.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_run_agent_skips_proxy_when_not_configured(self, monkeypatch):
