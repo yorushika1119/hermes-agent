@@ -873,6 +873,102 @@ class TestKernelRunReporting:
         )
 
     @pytest.mark.asyncio
+    async def test_submit_kernel_tool_events_use_specific_helpers(self, monkeypatch):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._load_kernel_url = lambda: "http://kernel.local"
+        started = AsyncMock(return_value={"ok": True})
+        completed = AsyncMock(return_value={"ok": True})
+        failed = AsyncMock(return_value={"ok": True})
+        blocked = AsyncMock(return_value={"ok": True})
+        monkeypatch.setattr("gateway.run.async_submit_tool_started", started)
+        monkeypatch.setattr("gateway.run.async_submit_tool_completed", completed)
+        monkeypatch.setattr("gateway.run.async_submit_tool_failed", failed)
+        monkeypatch.setattr("gateway.run.async_submit_action_blocked", blocked)
+
+        assert await GatewayRunner._submit_kernel_tool_started(
+            runner,
+            "ks-2",
+            "run-2",
+            action_id="call-1",
+            step_id="step-1",
+            tool="shell",
+            input_summary="echo hi",
+            runtime_refs={"tool_call_id": "call-1"},
+        ) is True
+        assert await GatewayRunner._submit_kernel_tool_completed(
+            runner,
+            "ks-2",
+            "run-2",
+            action_id="call-1",
+            step_id="step-1",
+            output_summary="hi",
+            runtime_refs={"tool_call_id": "call-1"},
+        ) is True
+        assert await GatewayRunner._submit_kernel_tool_failed(
+            runner,
+            "ks-2",
+            "run-2",
+            action_id="call-2",
+            step_id="step-1",
+            tool="shell",
+            error="boom",
+            runtime_refs={"tool_call_id": "call-2"},
+        ) is True
+        assert await GatewayRunner._submit_kernel_action_blocked(
+            runner,
+            "ks-2",
+            "run-2",
+            action_id="step-1",
+            step_id="step-1",
+            tool="agent_run",
+            reason="interrupted",
+            runtime_refs={"run_id": "run-2"},
+        ) is True
+
+        started.assert_awaited_once_with(
+            "http://kernel.local",
+            session_id="ks-2",
+            action_id="call-1",
+            step_id="step-1",
+            tool="shell",
+            input_summary="echo hi",
+            run_id="run-2",
+            runtime_refs={"tool_call_id": "call-1"},
+        )
+        completed.assert_awaited_once_with(
+            "http://kernel.local",
+            session_id="ks-2",
+            action_id="call-1",
+            step_id="step-1",
+            output_summary="hi",
+            output_ref="",
+            run_id="run-2",
+            runtime_refs={"tool_call_id": "call-1"},
+        )
+        failed.assert_awaited_once_with(
+            "http://kernel.local",
+            session_id="ks-2",
+            action_id="call-2",
+            step_id="step-1",
+            tool="shell",
+            error="boom",
+            run_id="run-2",
+            runtime_refs={"tool_call_id": "call-2"},
+        )
+        blocked.assert_awaited_once_with(
+            "http://kernel.local",
+            session_id="ks-2",
+            action_id="step-1",
+            step_id="step-1",
+            tool="agent_run",
+            reason="interrupted",
+            run_id="run-2",
+            runtime_refs={"run_id": "run-2"},
+        )
+
+    @pytest.mark.asyncio
     async def test_submit_kernel_run_result_reports_status_summary(self):
         from gateway.run import GatewayRunner
 
@@ -975,6 +1071,46 @@ class TestKernelRunReporting:
             request_type="TaskFailed",
             payload={"step_id": "run-4", "error": "boom"},
             kernel_run_id="run-4",
+        )
+
+    @pytest.mark.asyncio
+    async def test_submit_kernel_task_terminal_event_reports_interrupted_action_blocked(self):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._submit_kernel_event = AsyncMock(return_value=True)
+        runner._submit_kernel_action_blocked = AsyncMock(return_value=True)
+
+        result = {
+            "final_response": "",
+            "failed": False,
+            "interrupted": True,
+            "interrupt_message": "new user request",
+            "error": "",
+        }
+
+        await GatewayRunner._submit_kernel_task_terminal_event(
+            runner,
+            "ks-6",
+            "run-6",
+            result,
+            step_id="step-6",
+        )
+
+        runner._submit_kernel_action_blocked.assert_awaited_once_with(
+            "ks-6",
+            "run-6",
+            action_id="step-6",
+            step_id="step-6",
+            tool="agent_run",
+            reason="new user request",
+            runtime_refs={"run_id": "run-6"},
+        )
+        runner._submit_kernel_event.assert_awaited_once_with(
+            "ks-6",
+            request_type="TaskFailed",
+            payload={"step_id": "step-6", "error": "new user request"},
+            kernel_run_id="run-6",
         )
 
     @pytest.mark.asyncio

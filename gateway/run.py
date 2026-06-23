@@ -65,7 +65,11 @@ from hermes_cli.kernel_dispatch import (
     async_fail_thinker_dispatch,
     async_heartbeat_thinker_dispatch,
     async_record_conversation_ref,
+    async_submit_action_blocked,
     async_submit_runtime_event,
+    async_submit_tool_completed,
+    async_submit_tool_failed,
+    async_submit_tool_started,
 )
 from hermes_cli.fallback_config import get_fallback_chain
 
@@ -3621,6 +3625,126 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
             return False
 
+    async def _submit_kernel_tool_started(
+        self,
+        kernel_session_id: str,
+        kernel_run_id: str,
+        *,
+        action_id: str,
+        step_id: str,
+        tool: str,
+        input_summary: str = "",
+        runtime_refs: Optional[dict] = None,
+    ) -> bool:
+        kernel_url = self._load_kernel_url()
+        if not kernel_session_id or not kernel_url:
+            return False
+        try:
+            data = await async_submit_tool_started(
+                kernel_url,
+                session_id=kernel_session_id,
+                action_id=action_id,
+                step_id=step_id,
+                tool=tool,
+                input_summary=input_summary,
+                run_id=kernel_run_id,
+                runtime_refs=runtime_refs,
+            )
+            return data is not None
+        except Exception as exc:
+            logger.warning("Kernel ToolStarted submit failed for run %s: %s", kernel_run_id, exc)
+            return False
+
+    async def _submit_kernel_tool_completed(
+        self,
+        kernel_session_id: str,
+        kernel_run_id: str,
+        *,
+        action_id: str,
+        step_id: str,
+        output_summary: str = "",
+        output_ref: str = "",
+        runtime_refs: Optional[dict] = None,
+    ) -> bool:
+        kernel_url = self._load_kernel_url()
+        if not kernel_session_id or not kernel_url:
+            return False
+        try:
+            data = await async_submit_tool_completed(
+                kernel_url,
+                session_id=kernel_session_id,
+                action_id=action_id,
+                step_id=step_id,
+                output_summary=output_summary,
+                output_ref=output_ref,
+                run_id=kernel_run_id,
+                runtime_refs=runtime_refs,
+            )
+            return data is not None
+        except Exception as exc:
+            logger.warning("Kernel ToolCompleted submit failed for run %s: %s", kernel_run_id, exc)
+            return False
+
+    async def _submit_kernel_tool_failed(
+        self,
+        kernel_session_id: str,
+        kernel_run_id: str,
+        *,
+        action_id: str,
+        step_id: str,
+        tool: str = "",
+        error: str,
+        runtime_refs: Optional[dict] = None,
+    ) -> bool:
+        kernel_url = self._load_kernel_url()
+        if not kernel_session_id or not kernel_url:
+            return False
+        try:
+            data = await async_submit_tool_failed(
+                kernel_url,
+                session_id=kernel_session_id,
+                action_id=action_id,
+                step_id=step_id,
+                tool=tool,
+                error=error,
+                run_id=kernel_run_id,
+                runtime_refs=runtime_refs,
+            )
+            return data is not None
+        except Exception as exc:
+            logger.warning("Kernel ToolFailed submit failed for run %s: %s", kernel_run_id, exc)
+            return False
+
+    async def _submit_kernel_action_blocked(
+        self,
+        kernel_session_id: str,
+        kernel_run_id: str,
+        *,
+        action_id: str = "",
+        step_id: str = "",
+        tool: str = "",
+        reason: str,
+        runtime_refs: Optional[dict] = None,
+    ) -> bool:
+        kernel_url = self._load_kernel_url()
+        if not kernel_session_id or not kernel_url:
+            return False
+        try:
+            data = await async_submit_action_blocked(
+                kernel_url,
+                session_id=kernel_session_id,
+                action_id=action_id,
+                step_id=step_id,
+                tool=tool,
+                reason=reason,
+                run_id=kernel_run_id,
+                runtime_refs=runtime_refs,
+            )
+            return data is not None
+        except Exception as exc:
+            logger.warning("Kernel ActionBlocked submit failed for run %s: %s", kernel_run_id, exc)
+            return False
+
     async def _submit_kernel_run_result(
         self,
         kernel_session_id: str,
@@ -3727,10 +3851,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         step_id = self._kernel_step_id(kernel_run_id, step_id)
         if result.get("interrupted"):
+            interrupted_reason = str(result.get("interrupt_message") or "interrupted")[:200]
+            await self._submit_kernel_action_blocked(
+                kernel_session_id,
+                kernel_run_id,
+                action_id=step_id,
+                step_id=step_id,
+                tool="agent_run",
+                reason=interrupted_reason,
+                runtime_refs={"run_id": kernel_run_id},
+            )
             request_type = "TaskFailed"
             payload = {
                 "step_id": step_id,
-                "error": str(result.get("interrupt_message") or "interrupted")[:200],
+                "error": interrupted_reason,
             }
         elif result.get("failed") or result.get("error"):
             request_type = "TaskFailed"
@@ -14510,17 +14644,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         def _kernel_tool_start_callback_sync(call_id, tool_name, args) -> None:
             if not _run_still_current():
                 return
-            _schedule_kernel_event(
-                "ToolStarted",
-                {
-                    "action_id": str(call_id or ""),
-                    "step_id": _resolve_kernel_step_id(),
-                    "tool": str(tool_name or ""),
-                    "input_summary": self._kernel_tool_input_summary(tool_name, args),
-                    "runtime_refs": {
-                        "tool_call_id": str(call_id or ""),
-                    },
-                },
+            action_id = str(call_id or "")
+            safe_schedule_threadsafe(
+                self._submit_kernel_tool_started(
+                    kernel_session_id,
+                    kernel_run_id,
+                    action_id=action_id,
+                    step_id=_resolve_kernel_step_id(),
+                    tool=str(tool_name or ""),
+                    input_summary=self._kernel_tool_input_summary(tool_name, args),
+                    runtime_refs={"tool_call_id": action_id},
+                ),
+                _loop_for_step,
+                logger=logger,
+                log_message="kernel ToolStarted scheduling error",
             )
 
         def _kernel_tool_complete_callback_sync(call_id, tool_name, args, function_result) -> None:
@@ -14530,28 +14667,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             result_text = function_result if isinstance(function_result, str) else self._kernel_tool_output_summary(function_result)
             is_failure, _failure_suffix = _detect_tool_failure(str(tool_name or ""), result_text if isinstance(result_text, str) else None)
             if is_failure:
-                _schedule_kernel_event(
-                    "ToolFailed",
-                    {
-                        "action_id": action_id,
-                        "step_id": _resolve_kernel_step_id(),
-                        "error": self._kernel_tool_output_summary(function_result),
-                        "runtime_refs": {
-                            "tool_call_id": action_id,
-                        },
-                    },
+                safe_schedule_threadsafe(
+                    self._submit_kernel_tool_failed(
+                        kernel_session_id,
+                        kernel_run_id,
+                        action_id=action_id,
+                        step_id=_resolve_kernel_step_id(),
+                        tool=str(tool_name or ""),
+                        error=self._kernel_tool_output_summary(function_result),
+                        runtime_refs={"tool_call_id": action_id},
+                    ),
+                    _loop_for_step,
+                    logger=logger,
+                    log_message="kernel ToolFailed scheduling error",
                 )
                 return
-            _schedule_kernel_event(
-                "ToolCompleted",
-                {
-                    "action_id": action_id,
-                    "step_id": _resolve_kernel_step_id(),
-                    "output_summary": self._kernel_tool_output_summary(function_result),
-                    "runtime_refs": {
-                        "tool_call_id": action_id,
-                    },
-                },
+            safe_schedule_threadsafe(
+                self._submit_kernel_tool_completed(
+                    kernel_session_id,
+                    kernel_run_id,
+                    action_id=action_id,
+                    step_id=_resolve_kernel_step_id(),
+                    output_summary=self._kernel_tool_output_summary(function_result),
+                    runtime_refs={"tool_call_id": action_id},
+                ),
+                _loop_for_step,
+                logger=logger,
+                log_message="kernel ToolCompleted scheduling error",
             )
 
         def _kernel_reasoning_callback_sync(text: str) -> None:
