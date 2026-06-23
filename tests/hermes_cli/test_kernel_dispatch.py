@@ -3,6 +3,9 @@ from unittest.mock import patch
 import pytest
 
 from hermes_cli.kernel_dispatch import (
+    async_submit_tool_completed,
+    async_submit_tool_failed,
+    async_submit_tool_started,
     async_record_conversation_ref,
     complete_thinker_dispatch,
 )
@@ -98,3 +101,90 @@ async def test_async_record_conversation_ref_sends_message_ref_payload():
             "metadata": {"thinker_dispatch_id": "td_1"},
         },
     }
+
+
+@pytest.mark.asyncio
+async def test_async_submit_tool_events_use_kernel_request_payloads():
+    captured = []
+
+    class _AsyncClient:
+        def __init__(self, *, timeout):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def post(self, url, *, json):
+            captured.append(
+                {
+                    "timeout": self.timeout,
+                    "url": url,
+                    "json": json,
+                }
+            )
+            return _Response()
+
+    with patch("hermes_cli.kernel_dispatch.httpx.AsyncClient", _AsyncClient):
+        await async_submit_tool_started(
+            "http://kernel.local/",
+            session_id="ask_1",
+            run_id="run_1",
+            intent_version=3,
+            action_id="act_1",
+            step_id="step_1",
+            tool="shell",
+            input_summary="run command",
+            runtime_refs={"tool_call_id": "call_1"},
+        )
+        await async_submit_tool_completed(
+            "http://kernel.local/",
+            session_id="ask_1",
+            run_id="run_1",
+            intent_version=3,
+            action_id="act_1",
+            step_id="step_1",
+            output_summary="done",
+            output_ref="result_1",
+            runtime_refs={"tool_result_ref": "result_1"},
+        )
+        await async_submit_tool_failed(
+            "http://kernel.local/",
+            session_id="ask_1",
+            run_id="run_1",
+            intent_version=3,
+            action_id="act_2",
+            step_id="step_2",
+            tool="shell",
+            error="boom",
+            runtime_refs={"tool_call_id": "call_2"},
+        )
+
+    assert [item["json"]["request_type"] for item in captured] == [
+        "ToolStarted",
+        "ToolCompleted",
+        "ToolFailed",
+    ]
+    assert captured[0] == {
+        "timeout": 5.0,
+        "url": "http://kernel.local/kms/request",
+        "json": {
+            "session_id": "ask_1",
+            "component": "thinker",
+            "request_type": "ToolStarted",
+            "payload": {
+                "action_id": "act_1",
+                "step_id": "step_1",
+                "tool": "shell",
+                "input_summary": "run command",
+                "runtime_refs": {"tool_call_id": "call_1"},
+            },
+            "run_id": "run_1",
+            "intent_version": 3,
+            "runtime_refs": {"tool_call_id": "call_1"},
+        },
+    }
+    assert captured[1]["json"]["payload"]["output_ref"] == "result_1"
+    assert captured[2]["json"]["payload"]["error"] == "boom"

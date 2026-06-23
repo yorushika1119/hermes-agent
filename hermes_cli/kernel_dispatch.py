@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 import httpx
@@ -36,6 +37,150 @@ def _complete_payload(
     if runtime_refs:
         payload["runtime_refs"] = runtime_refs
     return payload
+
+
+def _runtime_event_payload(
+    *,
+    session_id: str,
+    request_type: str,
+    payload: dict[str, Any] | None = None,
+    component: str = "thinker",
+    run_id: str = "",
+    intent_version: int = 0,
+    runtime_refs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "session_id": session_id,
+        "component": component,
+        "request_type": request_type,
+        "payload": payload or {},
+        "run_id": run_id,
+        "intent_version": intent_version,
+        "runtime_refs": runtime_refs or {},
+    }
+
+
+async def async_submit_runtime_event(
+    kernel_url: str,
+    *,
+    session_id: str,
+    request_type: str,
+    payload: dict[str, Any] | None = None,
+    component: str = "thinker",
+    run_id: str = "",
+    intent_version: int = 0,
+    runtime_refs: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    kernel_url = _base_url(kernel_url)
+    if not kernel_url or not session_id or not request_type:
+        return None
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.post(
+            f"{kernel_url}/kms/request",
+            json=_runtime_event_payload(
+                session_id=session_id,
+                component=component,
+                request_type=request_type,
+                payload=payload,
+                run_id=run_id,
+                intent_version=intent_version,
+                runtime_refs=runtime_refs,
+            ),
+        )
+    resp.raise_for_status()
+    data = resp.json()
+    return data if isinstance(data, dict) else None
+
+
+async def async_submit_tool_started(
+    kernel_url: str,
+    *,
+    session_id: str,
+    step_id: str = "",
+    tool: str,
+    input_summary: str = "",
+    action_id: str = "",
+    run_id: str = "",
+    intent_version: int = 0,
+    runtime_refs: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    refs = runtime_refs or {}
+    resolved_action_id = action_id or str(refs.get("tool_call_id") or "") or f"act_{uuid.uuid4().hex[:8]}"
+    return await async_submit_runtime_event(
+        kernel_url,
+        session_id=session_id,
+        request_type="ToolStarted",
+        payload={
+            "action_id": resolved_action_id,
+            "step_id": step_id,
+            "tool": tool,
+            "input_summary": input_summary,
+            "runtime_refs": refs,
+        },
+        run_id=run_id,
+        intent_version=intent_version,
+        runtime_refs=refs,
+    )
+
+
+async def async_submit_tool_completed(
+    kernel_url: str,
+    *,
+    session_id: str,
+    action_id: str,
+    step_id: str = "",
+    output_summary: str = "",
+    output_ref: str = "",
+    run_id: str = "",
+    intent_version: int = 0,
+    runtime_refs: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    refs = runtime_refs or {}
+    return await async_submit_runtime_event(
+        kernel_url,
+        session_id=session_id,
+        request_type="ToolCompleted",
+        payload={
+            "action_id": action_id,
+            "step_id": step_id,
+            "output_summary": output_summary,
+            "output_ref": output_ref,
+            "runtime_refs": refs,
+        },
+        run_id=run_id,
+        intent_version=intent_version,
+        runtime_refs=refs,
+    )
+
+
+async def async_submit_tool_failed(
+    kernel_url: str,
+    *,
+    session_id: str,
+    action_id: str,
+    step_id: str = "",
+    tool: str = "",
+    error: str,
+    run_id: str = "",
+    intent_version: int = 0,
+    runtime_refs: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    refs = runtime_refs or {}
+    return await async_submit_runtime_event(
+        kernel_url,
+        session_id=session_id,
+        request_type="ToolFailed",
+        payload={
+            "action_id": action_id,
+            "step_id": step_id,
+            "tool": tool,
+            "error": error,
+            "runtime_refs": refs,
+        },
+        run_id=run_id,
+        intent_version=intent_version,
+        runtime_refs=refs,
+    )
 
 
 async def async_claim_thinker_dispatch(
