@@ -3,6 +3,7 @@ from unittest.mock import patch
 import pytest
 
 from hermes_cli.kernel_dispatch import (
+    async_submit_runtime_event,
     async_submit_tool_completed,
     async_submit_tool_failed,
     async_submit_tool_started,
@@ -188,3 +189,46 @@ async def test_async_submit_tool_events_use_kernel_request_payloads():
     }
     assert captured[1]["json"]["payload"]["output_ref"] == "result_1"
     assert captured[2]["json"]["payload"]["error"] == "boom"
+
+
+@pytest.mark.asyncio
+async def test_async_submit_runtime_event_returns_none_for_stale_run():
+    captured = {}
+
+    class _StaleResponse:
+        status_code = 400
+        text = "bad request"
+
+        def json(self):
+            return {"detail": "Stale thinker run: submitted run-old, active is run-new"}
+
+        def raise_for_status(self):
+            raise AssertionError("stale run should not raise")
+
+    class _AsyncClient:
+        def __init__(self, *, timeout):
+            captured["timeout"] = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def post(self, url, *, json):
+            captured["url"] = url
+            captured["json"] = json
+            return _StaleResponse()
+
+    with patch("hermes_cli.kernel_dispatch.httpx.AsyncClient", _AsyncClient):
+        result = await async_submit_runtime_event(
+            "http://kernel.local/",
+            session_id="ks_1",
+            request_type="RawResultAvailable",
+            payload={"status": "interrupted"},
+            run_id="run-old",
+        )
+
+    assert result is None
+    assert captured["url"] == "http://kernel.local/kms/request"
+    assert captured["json"]["run_id"] == "run-old"

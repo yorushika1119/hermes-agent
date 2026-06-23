@@ -87,6 +87,14 @@ async def async_submit_runtime_event(
                 runtime_refs=runtime_refs,
             ),
         )
+    if resp.status_code == 400:
+        detail = ""
+        try:
+            detail = str(resp.json().get("detail") or "")
+        except Exception:
+            detail = resp.text
+        if "Stale thinker run" in detail:
+            return None
     resp.raise_for_status()
     data = resp.json()
     return data if isinstance(data, dict) else None

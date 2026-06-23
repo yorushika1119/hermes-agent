@@ -823,23 +823,8 @@ class TestKernelRunReporting:
 
         runner, _sentinel = _make_runner()
         runner._load_kernel_url = lambda: "http://kernel.local"
-
-        stale_response = MagicMock()
-        stale_response.status_code = 400
-        stale_response.text = "bad request"
-        stale_response.json.return_value = {"detail": "Stale thinker run: submitted run-old, active is run-new"}
-
-        class _FakeClient:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return False
-
-            async def post(self, *args, **kwargs):
-                return stale_response
-
-        monkeypatch.setattr("gateway.run.httpx.AsyncClient", lambda timeout=5.0: _FakeClient())
+        submit = AsyncMock(return_value=None)
+        monkeypatch.setattr("gateway.run.async_submit_runtime_event", submit)
 
         ok = await GatewayRunner._submit_kernel_event(
             runner,
@@ -850,6 +835,42 @@ class TestKernelRunReporting:
         )
 
         assert ok is False
+        submit.assert_awaited_once_with(
+            "http://kernel.local",
+            session_id="ks-1",
+            request_type="RawResultAvailable",
+            payload={"status": "interrupted"},
+            run_id="run-old",
+            intent_version=0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_submit_kernel_event_uses_shared_runtime_helper(self, monkeypatch):
+        from gateway.run import GatewayRunner
+
+        runner, _sentinel = _make_runner()
+        runner._load_kernel_url = lambda: "http://kernel.local"
+        submit = AsyncMock(return_value={"ok": True})
+        monkeypatch.setattr("gateway.run.async_submit_runtime_event", submit)
+
+        ok = await GatewayRunner._submit_kernel_event(
+            runner,
+            "ks-2",
+            request_type="ToolStarted",
+            payload={"action_id": "call-1"},
+            kernel_run_id="run-2",
+            intent_version=4,
+        )
+
+        assert ok is True
+        submit.assert_awaited_once_with(
+            "http://kernel.local",
+            session_id="ks-2",
+            request_type="ToolStarted",
+            payload={"action_id": "call-1"},
+            run_id="run-2",
+            intent_version=4,
+        )
 
     @pytest.mark.asyncio
     async def test_submit_kernel_run_result_reports_status_summary(self):

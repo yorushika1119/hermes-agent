@@ -65,6 +65,7 @@ from hermes_cli.kernel_dispatch import (
     async_fail_thinker_dispatch,
     async_heartbeat_thinker_dispatch,
     async_record_conversation_ref,
+    async_submit_runtime_event,
 )
 from hermes_cli.fallback_config import get_fallback_chain
 
@@ -3601,28 +3602,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return False
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.post(
-                    f"{kernel_url}/kms/request",
-                    json={
-                        "session_id": kernel_session_id,
-                        "component": "thinker",
-                        "request_type": request_type,
-                        "payload": payload,
-                        "intent_version": intent_version,
-                        "run_id": kernel_run_id,
-                    },
-                )
-            if resp.status_code == 400:
-                detail = ""
-                try:
-                    detail = str(resp.json().get("detail") or "")
-                except Exception:
-                    detail = resp.text
-                if "Stale thinker run" in detail:
-                    return False
-            resp.raise_for_status()
-            return True
+            data = await async_submit_runtime_event(
+                kernel_url,
+                session_id=kernel_session_id,
+                request_type=request_type,
+                payload=payload,
+                run_id=kernel_run_id,
+                intent_version=intent_version,
+            )
+            return data is not None
         except Exception as exc:
             logger.warning(
                 "Kernel event submit failed for session %s run %s type %s: %s",
