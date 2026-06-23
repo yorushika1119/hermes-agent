@@ -191,6 +191,37 @@ async def async_submit_tool_failed(
     )
 
 
+async def async_submit_action_blocked(
+    kernel_url: str,
+    *,
+    session_id: str,
+    action_id: str = "",
+    step_id: str = "",
+    tool: str = "",
+    reason: str,
+    run_id: str = "",
+    intent_version: int = 0,
+    runtime_refs: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    refs = runtime_refs or {}
+    resolved_action_id = action_id or str(refs.get("tool_call_id") or "") or f"act_{uuid.uuid4().hex[:8]}"
+    return await async_submit_runtime_event(
+        kernel_url,
+        session_id=session_id,
+        request_type="ActionBlocked",
+        payload={
+            "action_id": resolved_action_id,
+            "step_id": step_id,
+            "tool": tool,
+            "reason": reason,
+            "runtime_refs": refs,
+        },
+        run_id=run_id,
+        intent_version=intent_version,
+        runtime_refs=refs,
+    )
+
+
 async def async_claim_thinker_dispatch(
     kernel_url: str,
     *,
@@ -410,6 +441,54 @@ def fail_thinker_dispatch(
     )
     if resp.status_code == 409:
         return None
+    resp.raise_for_status()
+    data = resp.json()
+    return data if isinstance(data, dict) else None
+
+
+def submit_action_blocked(
+    kernel_url: str,
+    *,
+    session_id: str,
+    action_id: str = "",
+    step_id: str = "",
+    tool: str = "",
+    reason: str,
+    run_id: str = "",
+    intent_version: int = 0,
+    runtime_refs: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    kernel_url = _base_url(kernel_url)
+    if not kernel_url or not session_id:
+        return None
+    refs = runtime_refs or {}
+    resolved_action_id = action_id or str(refs.get("tool_call_id") or "") or f"act_{uuid.uuid4().hex[:8]}"
+    resp = httpx.post(
+        f"{kernel_url}/kms/request",
+        json=_runtime_event_payload(
+            session_id=session_id,
+            request_type="ActionBlocked",
+            payload={
+                "action_id": resolved_action_id,
+                "step_id": step_id,
+                "tool": tool,
+                "reason": reason,
+                "runtime_refs": refs,
+            },
+            run_id=run_id,
+            intent_version=intent_version,
+            runtime_refs=refs,
+        ),
+        timeout=5.0,
+    )
+    if resp.status_code == 400:
+        detail = ""
+        try:
+            detail = str(resp.json().get("detail") or "")
+        except Exception:
+            detail = resp.text
+        if "Stale thinker run" in detail:
+            return None
     resp.raise_for_status()
     data = resp.json()
     return data if isinstance(data, dict) else None

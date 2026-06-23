@@ -3,12 +3,14 @@ from unittest.mock import patch
 import pytest
 
 from hermes_cli.kernel_dispatch import (
+    async_submit_action_blocked,
     async_submit_runtime_event,
     async_submit_tool_completed,
     async_submit_tool_failed,
     async_submit_tool_started,
     async_record_conversation_ref,
     complete_thinker_dispatch,
+    submit_action_blocked,
 )
 
 
@@ -162,11 +164,23 @@ async def test_async_submit_tool_events_use_kernel_request_payloads():
             error="boom",
             runtime_refs={"tool_call_id": "call_2"},
         )
+        await async_submit_action_blocked(
+            "http://kernel.local/",
+            session_id="ask_1",
+            run_id="run_1",
+            intent_version=3,
+            action_id="act_3",
+            step_id="step_3",
+            tool="shell",
+            reason="interrupted by user",
+            runtime_refs={"tool_call_id": "call_3"},
+        )
 
     assert [item["json"]["request_type"] for item in captured] == [
         "ToolStarted",
         "ToolCompleted",
         "ToolFailed",
+        "ActionBlocked",
     ]
     assert captured[0] == {
         "timeout": 5.0,
@@ -189,6 +203,51 @@ async def test_async_submit_tool_events_use_kernel_request_payloads():
     }
     assert captured[1]["json"]["payload"]["output_ref"] == "result_1"
     assert captured[2]["json"]["payload"]["error"] == "boom"
+    assert captured[3]["json"]["payload"]["reason"] == "interrupted by user"
+
+
+def test_submit_action_blocked_sends_kernel_request_payload():
+    captured = {}
+
+    def _post(url, *, json, timeout):
+        captured["url"] = url
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return _Response()
+
+    with patch("hermes_cli.kernel_dispatch.httpx.post", side_effect=_post):
+        result = submit_action_blocked(
+            "http://kernel.local/",
+            session_id="ask_1",
+            run_id="run_1",
+            intent_version=3,
+            action_id="act_3",
+            step_id="step_3",
+            tool="shell",
+            reason="interrupted by user",
+            runtime_refs={"tool_call_id": "call_3"},
+        )
+
+    assert result == {"dispatch_id": "td_1", "status": "completed"}
+    assert captured == {
+        "url": "http://kernel.local/kms/request",
+        "json": {
+            "session_id": "ask_1",
+            "component": "thinker",
+            "request_type": "ActionBlocked",
+            "payload": {
+                "action_id": "act_3",
+                "step_id": "step_3",
+                "tool": "shell",
+                "reason": "interrupted by user",
+                "runtime_refs": {"tool_call_id": "call_3"},
+            },
+            "run_id": "run_1",
+            "intent_version": 3,
+            "runtime_refs": {"tool_call_id": "call_3"},
+        },
+        "timeout": 5.0,
+    }
 
 
 @pytest.mark.asyncio
