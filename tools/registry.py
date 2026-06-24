@@ -20,6 +20,7 @@ import json
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set
 
@@ -351,10 +352,33 @@ class ToolRegistry:
         # TTL clock.
         check_results: Dict[Callable, bool] = {}
         entries_by_name = {entry.name: entry for entry in self._snapshot_entries()}
-        for name in sorted(tool_names):
-            entry = entries_by_name.get(name)
-            if not entry:
-                continue
+        requested_entries = [
+            entries_by_name[name]
+            for name in sorted(tool_names)
+            if name in entries_by_name
+        ]
+        check_fns = {
+            entry.check_fn
+            for entry in requested_entries
+            if entry.check_fn
+        }
+        if len(check_fns) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(check_fns))) as pool:
+                futures = {
+                    fn: pool.submit(_check_fn_cached, fn)
+                    for fn in check_fns
+                }
+                check_results = {
+                    fn: future.result()
+                    for fn, future in futures.items()
+                }
+        else:
+            check_results = {
+                fn: _check_fn_cached(fn)
+                for fn in check_fns
+            }
+        for entry in requested_entries:
+            name = entry.name
             if entry.check_fn:
                 if entry.check_fn not in check_results:
                     check_results[entry.check_fn] = _check_fn_cached(entry.check_fn)

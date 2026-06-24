@@ -111,6 +111,38 @@ class TestGetDefinitions:
         assert len(defs) == 2
         assert calls["count"] == 1
 
+    def test_runs_distinct_check_fns_in_parallel(self):
+        reg = ToolRegistry()
+        first_started = threading.Event()
+        second_started = threading.Event()
+
+        def first_check():
+            first_started.set()
+            return second_started.wait(timeout=1.0)
+
+        def second_check():
+            second_started.set()
+            return first_started.wait(timeout=1.0)
+
+        reg.register(
+            name="first",
+            toolset="parallel",
+            schema=_make_schema("first"),
+            handler=_dummy_handler,
+            check_fn=first_check,
+        )
+        reg.register(
+            name="second",
+            toolset="parallel",
+            schema=_make_schema("second"),
+            handler=_dummy_handler,
+            check_fn=second_check,
+        )
+
+        defs = reg.get_definitions({"first", "second"})
+
+        assert {d["function"]["name"] for d in defs} == {"first", "second"}
+
 
 class TestUnknownToolDispatch:
     def test_returns_error_json(self):
