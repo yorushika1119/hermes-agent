@@ -28,6 +28,7 @@ from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageTyp
 from gateway.session import SessionSource, build_session_key
 from scripts.live_interrupt_demo import (
     KernelRoutingAsyncClient,
+    TimingRecorder,
     collect_assistant_final,
     validate_kernel_glossary_answer,
 )
@@ -85,6 +86,19 @@ def test_collect_assistant_final_reassembles_real_model_stream_chunks():
     assert "KMS vs Kernel" in final
     assert "Interrupting current task" not in final
     validate_kernel_glossary_answer(final)
+
+
+def test_timing_recorder_records_delta_and_total_seconds():
+    values = iter([10.0, 10.25, 11.0])
+    timer = TimingRecorder(True, clock=lambda: next(values))
+
+    timer.mark("first")
+    timer.mark("second")
+
+    assert timer.rows() == [
+        ["first", "0.250", "0.250"],
+        ["second", "0.750", "1.000"],
+    ]
 
 
 @pytest.mark.asyncio

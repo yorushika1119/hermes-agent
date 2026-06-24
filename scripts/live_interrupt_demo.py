@@ -61,6 +61,32 @@ def print_table(title: str, headers: list[str], rows: list[list[str]]) -> None:
         print("| " + " | ".join(str(cell).replace("\n", " ") for cell in row) + " |", flush=True)
 
 
+class TimingRecorder:
+    def __init__(self, enabled: bool, *, clock=time.perf_counter):
+        self.enabled = enabled
+        self._clock = clock
+        self._start = clock()
+        self._last = self._start
+        self._rows: list[tuple[str, float, float]] = []
+
+    def mark(self, label: str) -> None:
+        if not self.enabled:
+            return
+        now = self._clock()
+        self._rows.append((label, now - self._last, now - self._start))
+        self._last = now
+
+    def rows(self) -> list[list[str]]:
+        return [
+            [label, f"{delta:.3f}", f"{total:.3f}"]
+            for label, delta, total in self._rows
+        ]
+
+    def print(self) -> None:
+        if self.enabled:
+            print_table("TIMING_TABLE:", ["step", "delta_s", "total_s"], self.rows())
+
+
 def validate_kernel_glossary_answer(text: str) -> None:
     lowered = text.lower()
     wrong_terms = ("kernel memory system", "kms judge", "kms as judge")
@@ -459,7 +485,8 @@ async def wait_for_first_turn_ready(
     return getattr(event, "_kernel_dispatch", {})
 
 
-async def main(real_model: bool = False, scenario: str = "interrupt"):
+async def main(real_model: bool = False, scenario: str = "interrupt", timing: bool = False):
+    timer = TimingRecorder(timing)
     previous_run_agent = None
     previous_store = kernel_api_server._store
     previous_engine = kernel_api_server._engine
@@ -553,6 +580,7 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
             runner._resolve_session_reasoning_config = lambda *args, **kwargs: None
         adapter.set_message_handler(runner._handle_message)
         adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
+        timer.mark("setup_ready")
 
         if real_model:
             first_text = (
@@ -580,12 +608,14 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
 
         print("USER#1:", first.text, flush=True)
         await adapter.handle_message(first)
+        timer.mark("user1_enqueued")
         first_dispatch = await wait_for_first_turn_ready(
             runner,
             first,
             session_key,
             timeout=75.0 if real_model else 10.0,
         )
+        timer.mark("first_dispatch_ready")
         print(
             "KERNEL_AFTER_USER#1:",
             {
@@ -603,9 +633,11 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
 
         if second_delay:
             await asyncio.sleep(second_delay)
+            timer.mark("second_delay")
 
         print("USER#2:", second.text, flush=True)
         await adapter.handle_message(second)
+        timer.mark("user2_handled")
 
         second_dispatch = getattr(second, "_kernel_dispatch", {})
         print(
@@ -622,6 +654,7 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
         kernel_session_id = runner._kernel_session_ids.get(session_key, "")
         if kernel_session_id:
             thinker_mid = await engine.get_thinker_view(kernel_session_id)
+            timer.mark("mid_thinker_view_loaded")
             print("ACTIVE_RUN_DURING_SECOND_TURN:", thinker_mid["cancellation"]["active_run_id"], flush=True)
             if scenario == "kernel-status":
                 dispatches_mid = await store.list_thinker_dispatches(kernel_session_id=kernel_session_id)
@@ -659,6 +692,7 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
                 ):
                     break
             await asyncio.sleep(0.1)
+        timer.mark("runs_finished")
 
         sent_texts = [item["content"] for item in adapter.sent if isinstance(item.get("content"), str)]
         print("ASSISTANT_OUTPUTS:", flush=True)
@@ -670,6 +704,7 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
         conversation_refs = await store.list_task_conversation_refs(
             kernel_session_id=kernel_session_id,
         )
+        timer.mark("final_views_loaded")
         print("RUNNER_ACTIVE_RUN_MAP:", dict(runner._kernel_active_run_ids), flush=True)
         print("KERNEL_SESSION:", kernel_session_id, flush=True)
         print("ACTIVE_RUN_AFTER_DONE:", thinker["cancellation"]["active_run_id"], flush=True)
@@ -770,6 +805,7 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
                     ["7", "kernel", "active_run cleared", "", "", thinker["cancellation"]["active_run_id"] or "empty"],
                 ],
             )
+        timer.print()
     finally:
         if previous_run_agent is not None:
             sys.modules["run_agent"] = previous_run_agent
@@ -820,5 +856,10 @@ if __name__ == "__main__":
         default="interrupt",
         help="Smoke scenario to run.",
     )
+    parser.add_argument(
+        "--timing",
+        action="store_true",
+        help="Print per-stage timing for the smoke run.",
+    )
     args = parser.parse_args()
-    asyncio.run(main(real_model=args.real_model, scenario=args.scenario))
+    asyncio.run(main(real_model=args.real_model, scenario=args.scenario, timing=args.timing))
