@@ -30,6 +30,7 @@ from scripts.live_interrupt_demo import (
     KernelRoutingAsyncClient,
     TimingRecorder,
     collect_assistant_final,
+    probe_first_turn_gateway_state,
     validate_kernel_glossary_answer,
 )
 
@@ -119,6 +120,51 @@ def test_timing_recorder_adds_prefixed_remote_timings():
         ["kms_dispatch_1.prepare", "1.250", "1.250"],
         ["kms_dispatch_1.execute", "2.500", "3.750"],
     ]
+
+
+def test_timing_recorder_mark_once_skips_duplicate_labels():
+    values = iter([10.0, 10.25, 10.5])
+    timer = TimingRecorder(True, clock=lambda: next(values))
+
+    timer.mark_once("same")
+    timer.mark_once("same")
+
+    assert timer.rows() == [["same", "0.250", "0.250"]]
+
+
+@pytest.mark.asyncio
+async def test_probe_first_turn_gateway_state_records_gateway_milestones():
+    timer = TimingRecorder(True)
+    event = SimpleNamespace(_kernel_dispatch={})
+    session_key = "session-demo"
+    runner = SimpleNamespace(_running_agents={})
+
+    task = asyncio.create_task(
+        probe_first_turn_gateway_state(
+            timer,
+            runner,
+            event,
+            session_key,
+            poll_interval=0.001,
+            timeout=0.2,
+        )
+    )
+    await asyncio.sleep(0.005)
+    runner._running_agents[session_key] = gateway_run._AGENT_PENDING_SENTINEL
+    await asyncio.sleep(0.005)
+    event._kernel_dispatch = {
+        "action": "start_new_task",
+        "thinker_dispatch_id": "td-demo",
+    }
+    await asyncio.sleep(0.005)
+    runner._running_agents[session_key] = object()
+    await task
+
+    labels = [row[0] for row in timer.rows()]
+    assert "gateway.first_turn.pending_sentinel_seen" in labels
+    assert "gateway.first_turn.dispatch.start_new_task" in labels
+    assert "gateway.first_turn.dispatch_id_seen" in labels
+    assert "gateway.first_turn.agent_promoted" in labels
 
 
 @pytest.mark.asyncio

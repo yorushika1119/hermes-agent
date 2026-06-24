@@ -68,6 +68,7 @@ class TimingRecorder:
         self._start = clock()
         self._last = self._start
         self._rows: list[tuple[str, float, float]] = []
+        self._seen_labels: set[str] = set()
 
     def mark(self, label: str) -> None:
         if not self.enabled:
@@ -75,6 +76,12 @@ class TimingRecorder:
         now = self._clock()
         self._rows.append((label, now - self._last, now - self._start))
         self._last = now
+
+    def mark_once(self, label: str) -> None:
+        if label in self._seen_labels:
+            return
+        self._seen_labels.add(label)
+        self.mark(label)
 
     def start_span(self) -> float:
         return self._clock()
@@ -512,6 +519,36 @@ async def wait_for_first_turn_ready(
     return getattr(event, "_kernel_dispatch", {})
 
 
+async def probe_first_turn_gateway_state(
+    timer: TimingRecorder,
+    runner,
+    event: MessageEvent,
+    session_key: str,
+    *,
+    poll_interval: float = 0.05,
+    timeout: float = 120.0,
+) -> None:
+    if not timer.enabled:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        dispatch = getattr(event, "_kernel_dispatch", {})
+        if isinstance(dispatch, dict):
+            action = str(dispatch.get("action") or "").strip()
+            if action:
+                timer.mark_once(f"gateway.first_turn.dispatch.{action}")
+            if dispatch.get("thinker_dispatch_id"):
+                timer.mark_once("gateway.first_turn.dispatch_id_seen")
+
+        running_agent = getattr(runner, "_running_agents", {}).get(session_key)
+        if running_agent is gateway_run._AGENT_PENDING_SENTINEL:
+            timer.mark_once("gateway.first_turn.pending_sentinel_seen")
+        elif running_agent:
+            timer.mark_once("gateway.first_turn.agent_promoted")
+            return
+        await asyncio.sleep(poll_interval)
+
+
 async def main(real_model: bool = False, scenario: str = "interrupt", timing: bool = False):
     timer = TimingRecorder(timing)
     previous_run_agent = None
@@ -525,6 +562,7 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
     previous_stage_deepseek_api_keys = None
     original_gateway_values = None
     original_httpx_async_client = httpx.AsyncClient
+    first_probe_task = None
     try:
         if real_model:
             from run_agent import AIAgent  # noqa: F401
@@ -610,6 +648,7 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
                 nonlocal dispatch_counter
                 dispatch_counter += 1
                 label = f"kms_dispatch_{dispatch_counter}"
+                timer.mark_once(f"{label}.started")
                 started_at = timer.start_span()
                 event = args[0] if args else None
                 existing_dispatch = getattr(event, "_kernel_dispatch", None)
@@ -630,12 +669,58 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
                 nonlocal agent_run_counter
                 agent_run_counter += 1
                 label = f"agent_run_{agent_run_counter}"
+                timer.mark_once(f"{label}.started")
                 started_at = timer.start_span()
                 try:
                     return await original_run_agent(*args, **kwargs)
                 finally:
                     timer.end_span(label, started_at)
 
+            handle_message_counter = 0
+            original_handle_message = runner._handle_message
+
+            async def timed_handle_message(*args, **kwargs):
+                nonlocal handle_message_counter
+                handle_message_counter += 1
+                label = f"gateway.handle_message_{handle_message_counter}"
+                timer.mark_once(f"{label}.started")
+                started_at = timer.start_span()
+                try:
+                    return await original_handle_message(*args, **kwargs)
+                finally:
+                    timer.end_span(label, started_at)
+
+            busy_counter = 0
+            original_busy_handler = runner._handle_active_session_busy_message
+
+            async def timed_busy_handler(*args, **kwargs):
+                nonlocal busy_counter
+                busy_counter += 1
+                label = f"gateway.busy_handler_{busy_counter}"
+                timer.mark_once(f"{label}.started")
+                started_at = timer.start_span()
+                try:
+                    return await original_busy_handler(*args, **kwargs)
+                finally:
+                    timer.end_span(label, started_at)
+
+            handle_with_agent_counter = 0
+            original_handle_message_with_agent = runner._handle_message_with_agent
+
+            async def timed_handle_message_with_agent(*args, **kwargs):
+                nonlocal handle_with_agent_counter
+                handle_with_agent_counter += 1
+                label = f"gateway.handle_message_with_agent_{handle_with_agent_counter}"
+                timer.mark_once(f"{label}.started")
+                started_at = timer.start_span()
+                try:
+                    return await original_handle_message_with_agent(*args, **kwargs)
+                finally:
+                    timer.end_span(label, started_at)
+
+            runner._handle_message = timed_handle_message
+            runner._handle_active_session_busy_message = timed_busy_handler
+            runner._handle_message_with_agent = timed_handle_message_with_agent
             runner._dispatch_kernel_user_message = timed_dispatch_kernel_user_message
             runner._run_agent = timed_run_agent
 
@@ -670,6 +755,16 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
         first = make_event(first_text, "msg-1")
         second = make_event(second_text, "msg-2")
         session_key = build_session_key(first.source)
+        if timing:
+            first_probe_task = asyncio.create_task(
+                probe_first_turn_gateway_state(
+                    timer,
+                    runner,
+                    first,
+                    session_key,
+                    timeout=75.0 if real_model else 10.0,
+                )
+            )
 
         print("USER#1:", first.text, flush=True)
         await adapter.handle_message(first)
@@ -680,6 +775,8 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
             session_key,
             timeout=75.0 if real_model else 10.0,
         )
+        if first_probe_task is not None:
+            await asyncio.wait({first_probe_task}, timeout=0.1)
         timer.mark("first_dispatch_ready")
         print(
             "KERNEL_AFTER_USER#1:",
@@ -872,6 +969,8 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
             )
         timer.print()
     finally:
+        if first_probe_task is not None and not first_probe_task.done():
+            first_probe_task.cancel()
         if previous_run_agent is not None:
             sys.modules["run_agent"] = previous_run_agent
         elif not real_model:
