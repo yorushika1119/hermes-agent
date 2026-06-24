@@ -76,6 +76,16 @@ class TimingRecorder:
         self._rows.append((label, now - self._last, now - self._start))
         self._last = now
 
+    def start_span(self) -> float:
+        return self._clock()
+
+    def end_span(self, label: str, started_at: float) -> None:
+        if not self.enabled:
+            return
+        now = self._clock()
+        self._rows.append((label, now - started_at, now - self._start))
+        self._last = now
+
     def rows(self) -> list[list[str]]:
         return [
             [label, f"{delta:.3f}", f"{total:.3f}"]
@@ -574,6 +584,36 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
 
         adapter = CaptureAdapter()
         runner = make_runner(adapter)
+        if timing:
+            dispatch_counter = 0
+            original_dispatch_kernel_user_message = runner._dispatch_kernel_user_message
+
+            async def timed_dispatch_kernel_user_message(*args, **kwargs):
+                nonlocal dispatch_counter
+                dispatch_counter += 1
+                label = f"kms_dispatch_{dispatch_counter}"
+                started_at = timer.start_span()
+                try:
+                    return await original_dispatch_kernel_user_message(*args, **kwargs)
+                finally:
+                    timer.end_span(label, started_at)
+
+            agent_run_counter = 0
+            original_run_agent = runner._run_agent
+
+            async def timed_run_agent(*args, **kwargs):
+                nonlocal agent_run_counter
+                agent_run_counter += 1
+                label = f"agent_run_{agent_run_counter}"
+                started_at = timer.start_span()
+                try:
+                    return await original_run_agent(*args, **kwargs)
+                finally:
+                    timer.end_span(label, started_at)
+
+            runner._dispatch_kernel_user_message = timed_dispatch_kernel_user_message
+            runner._run_agent = timed_run_agent
+
         if real_model:
             runner._reasoning_config = None
             runner._load_reasoning_config = lambda *args, **kwargs: None

@@ -89,15 +89,18 @@ def test_collect_assistant_final_reassembles_real_model_stream_chunks():
 
 
 def test_timing_recorder_records_delta_and_total_seconds():
-    values = iter([10.0, 10.25, 11.0])
+    values = iter([10.0, 10.25, 11.0, 11.5, 12.0])
     timer = TimingRecorder(True, clock=lambda: next(values))
 
     timer.mark("first")
     timer.mark("second")
+    started_at = timer.start_span()
+    timer.end_span("span", started_at)
 
     assert timer.rows() == [
         ["first", "0.250", "0.250"],
         ["second", "0.750", "1.000"],
+        ["span", "0.500", "2.000"],
     ]
 
 
