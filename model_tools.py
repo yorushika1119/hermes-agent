@@ -538,13 +538,16 @@ def _compute_tool_definitions(
     try:
         from tools.tool_search import assemble_tool_defs, load_config as _load_ts_config
         ts_cfg = _load_ts_config()
+        _mark_timing("model_tools.after_tool_search_config")
         if not skip_tool_search_assembly and ts_cfg.enabled != "off":
             context_length = _resolve_active_context_length()
+            _mark_timing("model_tools.after_tool_search_context_length")
             assembly = assemble_tool_defs(
                 filtered_tools,
                 context_length=context_length,
                 config=ts_cfg,
             )
+            _mark_timing("model_tools.after_tool_search_assemble")
             if assembly.activated and not quiet_mode:
                 print(
                     f"🔎 Tool Search: {assembly.deferred_count} MCP/plugin tools deferred "
@@ -574,8 +577,18 @@ def _resolve_active_context_length() -> int:
         model_id = (model_cfg.get("model") or model_cfg.get("default") or "").strip()
         if not model_id:
             return 0
+        provider = str(model_cfg.get("provider") or "").strip().lower()
+        base_url = str(model_cfg.get("base_url") or "").strip()
+        raw_context_length = model_cfg.get("context_length")
+        config_context_length = int(raw_context_length) if raw_context_length else None
         from agent.model_metadata import get_model_context_length
-        return int(get_model_context_length(model_id) or 0)
+        return int(get_model_context_length(
+            model_id,
+            base_url=base_url,
+            config_context_length=config_context_length,
+            provider=provider,
+            custom_providers=cfg.get("custom_providers"),
+        ) or 0)
     except Exception as e:
         logger.debug("Could not resolve active context length: %s", e)
         return 0

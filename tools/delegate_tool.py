@@ -19,6 +19,7 @@ never the child's intermediate tool calls or reasoning.
 import enum
 import json
 import logging
+import sys
 
 logger = logging.getLogger(__name__)
 import os
@@ -2577,14 +2578,11 @@ def _load_config() -> dict:
     ``delegation.model`` / ``delegation.provider`` are picked up regardless
     of the entry point (CLI, gateway, cron).
     """
-    try:
-        from cli import CLI_CONFIG
-
-        cfg = CLI_CONFIG.get("delegation") or {}
+    cli_module = sys.modules.get("cli")
+    if cli_module is not None:
+        cfg = getattr(cli_module, "CLI_CONFIG", {}).get("delegation") or {}
         if cfg:
             return cfg
-    except Exception:
-        pass
     try:
         from hermes_cli.config import load_config
 

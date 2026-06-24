@@ -11,6 +11,7 @@ Run with:  python -m pytest tests/test_delegate.py -v
 
 import json
 import os
+import sys
 import threading
 import time
 import unittest
@@ -74,6 +75,24 @@ class TestDelegateRequirements(unittest.TestCase):
         # predictable budgets.
         self.assertNotIn("max_iterations", props)
         self.assertNotIn("maxItems", props["tasks"])  # removed — limit is now runtime-configurable
+
+    def test_load_config_does_not_import_cli_when_cli_is_not_loaded(self):
+        from tools import delegate_tool
+
+        previous_cli = sys.modules.pop("cli", None)
+        try:
+            with patch(
+                "hermes_cli.config.load_config",
+                return_value={"delegation": {"max_concurrent_children": 7}},
+            ):
+                self.assertEqual(
+                    delegate_tool._load_config(),
+                    {"max_concurrent_children": 7},
+                )
+            self.assertNotIn("cli", sys.modules)
+        finally:
+            if previous_cli is not None:
+                sys.modules["cli"] = previous_cli
 
     def test_schema_description_advertises_runtime_limits(self):
         """The model must see the user's actual concurrency / spawn-depth caps,

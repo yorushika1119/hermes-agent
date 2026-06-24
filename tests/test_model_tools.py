@@ -11,6 +11,7 @@ from model_tools import (
     get_toolset_for_tool,
     set_tool_timing_hook,
     _clear_tool_defs_cache,
+    _resolve_active_context_length,
     _AGENT_LOOP_TOOLS,
     _LEGACY_TOOLSET_MAP,
     TOOL_TO_TOOLSET_MAP,
@@ -39,6 +40,32 @@ def test_get_tool_definitions_timing_hook_records_cache_hit():
         "model_tools.cache_hit",
         "model_tools.get_tool_definitions.complete",
     ]
+
+
+def test_resolve_active_context_length_uses_provider_config():
+    custom_providers = [{"base_url": "https://custom.invalid/v1"}]
+
+    with (
+        patch("hermes_cli.config.load_config", return_value={
+            "model": {
+                "default": "deepseek-v4-pro",
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com/v1",
+                "context_length": "131072",
+            },
+            "custom_providers": custom_providers,
+        }),
+        patch("agent.model_metadata.get_model_context_length", return_value=131072) as mock_get,
+    ):
+        assert _resolve_active_context_length() == 131072
+
+    mock_get.assert_called_once_with(
+        "deepseek-v4-pro",
+        base_url="https://api.deepseek.com/v1",
+        config_context_length=131072,
+        provider="deepseek",
+        custom_providers=custom_providers,
+    )
 
 
 class TestHandleFunctionCall:
