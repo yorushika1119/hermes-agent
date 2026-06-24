@@ -30,6 +30,7 @@ from scripts.live_interrupt_demo import (
     KernelRoutingAsyncClient,
     TimingRecorder,
     install_agent_init_timing_hook,
+    install_model_tools_timing_hook,
     collect_assistant_final,
     install_timed_ai_agent,
     probe_first_turn_gateway_state,
@@ -176,6 +177,29 @@ def test_install_agent_init_timing_hook_prefixes_counted_labels():
     assert timer.rows() == [
         ["gateway.agent_init.start_1", "0.200", "0.200"],
         ["gateway.agent_init.start_2", "0.300", "0.500"],
+    ]
+
+
+def test_install_model_tools_timing_hook_prefixes_counted_labels():
+    values = iter([1.0, 1.2, 1.5, 2.0])
+    timer = TimingRecorder(True, clock=lambda: next(values))
+    state = {"hook": "previous"}
+
+    def _set_hook(hook):
+        previous = state["hook"]
+        state["hook"] = hook
+        return previous
+
+    module = SimpleNamespace(set_tool_timing_hook=_set_hook)
+
+    previous = install_model_tools_timing_hook(timer, module)
+    state["hook"]("model_tools.compute.start")
+    state["hook"]("model_tools.compute.start")
+
+    assert previous == "previous"
+    assert timer.rows() == [
+        ["gateway.model_tools.compute.start_1", "0.200", "0.200"],
+        ["gateway.model_tools.compute.start_2", "0.300", "0.500"],
     ]
 
 

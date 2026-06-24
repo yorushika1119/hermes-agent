@@ -203,6 +203,16 @@ def install_agent_init_timing_hook(timer: TimingRecorder, agent_init_module):
     return agent_init_module.set_init_timing_hook(_hook)
 
 
+def install_model_tools_timing_hook(timer: TimingRecorder, model_tools_module):
+    counts: dict[str, int] = {}
+
+    def _hook(label: str) -> None:
+        counts[label] = counts.get(label, 0) + 1
+        timer.mark(f"gateway.{label}_{counts[label]}")
+
+    return model_tools_module.set_tool_timing_hook(_hook)
+
+
 class KernelRoutingAsyncClient:
     """Route demo Kernel calls to ASGI while preserving real external HTTP calls."""
 
@@ -596,15 +606,23 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
     original_ai_agent_cls = None
     timed_agent_init_module = None
     previous_agent_init_hook = None
+    timed_model_tools_module = None
+    previous_model_tools_hook = None
     try:
         if real_model:
             import run_agent as real_run_agent_module
             if timing:
                 import agent.agent_init as real_agent_init_module
+                import model_tools as real_model_tools_module
                 timed_agent_init_module = real_agent_init_module
                 previous_agent_init_hook = install_agent_init_timing_hook(
                     timer,
                     real_agent_init_module,
+                )
+                timed_model_tools_module = real_model_tools_module
+                previous_model_tools_hook = install_model_tools_timing_hook(
+                    timer,
+                    real_model_tools_module,
                 )
                 timed_run_agent_module = real_run_agent_module
                 original_ai_agent_cls = install_timed_ai_agent(
@@ -1018,6 +1036,8 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
             first_probe_task.cancel()
         if timed_agent_init_module is not None:
             timed_agent_init_module.set_init_timing_hook(previous_agent_init_hook)
+        if timed_model_tools_module is not None:
+            timed_model_tools_module.set_tool_timing_hook(previous_model_tools_hook)
         if timed_run_agent_module is not None and original_ai_agent_cls is not None:
             timed_run_agent_module.AIAgent = original_ai_agent_cls
         if previous_run_agent is not None:

@@ -6,8 +6,11 @@ from unittest.mock import ANY, call, patch
 
 from model_tools import (
     handle_function_call,
+    get_tool_definitions,
     get_all_tool_names,
     get_toolset_for_tool,
+    set_tool_timing_hook,
+    _clear_tool_defs_cache,
     _AGENT_LOOP_TOOLS,
     _LEGACY_TOOLSET_MAP,
     TOOL_TO_TOOLSET_MAP,
@@ -17,6 +20,26 @@ from model_tools import (
 # =========================================================================
 # handle_function_call
 # =========================================================================
+
+def test_get_tool_definitions_timing_hook_records_cache_hit():
+    events = []
+    _clear_tool_defs_cache()
+    previous = set_tool_timing_hook(events.append)
+    try:
+        get_tool_definitions(enabled_toolsets=[], quiet_mode=True)
+        events.clear()
+
+        get_tool_definitions(enabled_toolsets=[], quiet_mode=True)
+    finally:
+        set_tool_timing_hook(previous)
+        _clear_tool_defs_cache()
+
+    assert events == [
+        "model_tools.get_tool_definitions.start",
+        "model_tools.cache_hit",
+        "model_tools.get_tool_definitions.complete",
+    ]
+
 
 class TestHandleFunctionCall:
     def test_agent_loop_tool_returns_error(self):

@@ -33,6 +33,19 @@ from tools.registry import discover_builtin_tools, registry
 from toolsets import resolve_toolset, validate_toolset
 
 logger = logging.getLogger(__name__)
+_TIMING_HOOK = None
+
+
+def set_tool_timing_hook(hook):
+    global _TIMING_HOOK
+    previous = _TIMING_HOOK
+    _TIMING_HOOK = hook
+    return previous
+
+
+def _mark_timing(label: str) -> None:
+    if callable(_TIMING_HOOK):
+        _TIMING_HOOK(label)
 
 
 # =============================================================================
@@ -293,6 +306,7 @@ def get_tool_definitions(
     Returns:
         Filtered list of OpenAI-format tool definitions.
     """
+    _mark_timing("model_tools.get_tool_definitions.start")
     # Fast path: memoized result when the caller doesn't need stdout prints.
     # The cache key captures every argument-level input; the registry
     # generation captures registry mutations (MCP refresh, plugin load).
@@ -319,12 +333,14 @@ def get_tool_definitions(
         )
         cached = _tool_defs_cache.get(cache_key)
         if cached is not None:
+            _mark_timing("model_tools.cache_hit")
             # Update _last_resolved_tool_names so downstream callers see
             # consistent state even on a cache hit.
             global _last_resolved_tool_names
             _last_resolved_tool_names = [t["function"]["name"] for t in cached]
             # Return a shallow copy of the list but share the dict references —
             # schemas are treated as read-only by all known callers.
+            _mark_timing("model_tools.get_tool_definitions.complete")
             return list(cached)
 
     result = _compute_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode,
@@ -343,7 +359,9 @@ def get_tool_definitions(
         if len(_tool_defs_cache) >= _TOOL_DEFS_CACHE_MAX:
             _tool_defs_cache.pop(next(iter(_tool_defs_cache)))  # evict oldest
         _tool_defs_cache[cache_key] = result
+        _mark_timing("model_tools.get_tool_definitions.complete")
         return list(result)
+    _mark_timing("model_tools.get_tool_definitions.complete")
     return result
 
 
@@ -354,6 +372,7 @@ def _compute_tool_definitions(
     skip_tool_search_assembly: bool = False,
 ) -> List[Dict[str, Any]]:
     """Uncached implementation of :func:`get_tool_definitions`."""
+    _mark_timing("model_tools.compute.start")
     # Determine which tool names the caller wants
     tools_to_include: set = set()
 
@@ -410,8 +429,10 @@ def _compute_tool_definitions(
     # needed; plugins respect enabled_toolsets / disabled_toolsets like any
     # other toolset.
 
+    _mark_timing("model_tools.after_toolset_resolve")
     # Ask the registry for schemas (only returns tools whose check_fn passes)
     filtered_tools = registry.get_definitions(tools_to_include, quiet=quiet_mode)
+    _mark_timing("model_tools.after_registry_definitions")
 
     # The set of tool names that actually passed check_fn filtering.
     # Use this (not tools_to_include) for any downstream schema that references
@@ -502,6 +523,7 @@ def _compute_tool_definitions(
         filtered_tools = sanitize_tool_schemas(filtered_tools)
     except Exception as e:  # pragma: no cover — defensive
         logger.warning("Schema sanitization skipped: %s", e)
+    _mark_timing("model_tools.after_schema_sanitize")
 
     # ── Tool Search (progressive disclosure) ────────────────────────────
     # Conditionally replace MCP + plugin (non-core) tools with three bridge
@@ -532,6 +554,7 @@ def _compute_tool_definitions(
             filtered_tools = assembly.tool_defs
     except Exception as e:  # pragma: no cover — never break tool loading
         logger.warning("Tool search assembly skipped: %s", e)
+    _mark_timing("model_tools.after_tool_search")
 
     return filtered_tools
 

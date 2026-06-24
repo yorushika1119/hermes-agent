@@ -915,7 +915,9 @@ def init_agent(
         agent.api_key = client_kwargs.get("api_key", "")
         agent.base_url = client_kwargs.get("base_url", agent.base_url)
         try:
+            _mark_timing("agent_init.before_openai_client_create")
             agent.client = agent._create_openai_client(client_kwargs, reason="agent_init", shared=True)
+            _mark_timing("agent_init.after_openai_client_create")
             if not agent.quiet_mode:
                 print(f"🤖 AI Agent initialized with model: {agent.model}")
                 if base_url:
