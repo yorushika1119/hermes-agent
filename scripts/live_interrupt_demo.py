@@ -174,6 +174,35 @@ def collect_assistant_final(sent_texts: list[str], *, real_model: bool) -> str:
     return "".join(chunk for chunk in chunks if chunk).strip()
 
 
+def install_timed_ai_agent(timer: TimingRecorder, run_agent_module):
+    original_ai_agent = run_agent_module.AIAgent
+    counter = {"value": 0}
+
+    class TimedAIAgent(original_ai_agent):
+        def __init__(self, *args, **kwargs):
+            counter["value"] += 1
+            label = f"gateway.ai_agent_init_{counter['value']}"
+            timer.mark_once(f"{label}.started")
+            started_at = timer.start_span()
+            try:
+                super().__init__(*args, **kwargs)
+            finally:
+                timer.end_span(label, started_at)
+
+    run_agent_module.AIAgent = TimedAIAgent
+    return original_ai_agent
+
+
+def install_agent_init_timing_hook(timer: TimingRecorder, agent_init_module):
+    counts: dict[str, int] = {}
+
+    def _hook(label: str) -> None:
+        counts[label] = counts.get(label, 0) + 1
+        timer.mark(f"gateway.{label}_{counts[label]}")
+
+    return agent_init_module.set_init_timing_hook(_hook)
+
+
 class KernelRoutingAsyncClient:
     """Route demo Kernel calls to ASGI while preserving real external HTTP calls."""
 
@@ -563,9 +592,25 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
     original_gateway_values = None
     original_httpx_async_client = httpx.AsyncClient
     first_probe_task = None
+    timed_run_agent_module = None
+    original_ai_agent_cls = None
+    timed_agent_init_module = None
+    previous_agent_init_hook = None
     try:
         if real_model:
-            from run_agent import AIAgent  # noqa: F401
+            import run_agent as real_run_agent_module
+            if timing:
+                import agent.agent_init as real_agent_init_module
+                timed_agent_init_module = real_agent_init_module
+                previous_agent_init_hook = install_agent_init_timing_hook(
+                    timer,
+                    real_agent_init_module,
+                )
+                timed_run_agent_module = real_run_agent_module
+                original_ai_agent_cls = install_timed_ai_agent(
+                    timer,
+                    real_run_agent_module,
+                )
         else:
             fake_run_agent = types.ModuleType("run_agent")
             fake_run_agent.AIAgent = DemoAgent
@@ -971,6 +1016,10 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
     finally:
         if first_probe_task is not None and not first_probe_task.done():
             first_probe_task.cancel()
+        if timed_agent_init_module is not None:
+            timed_agent_init_module.set_init_timing_hook(previous_agent_init_hook)
+        if timed_run_agent_module is not None and original_ai_agent_cls is not None:
+            timed_run_agent_module.AIAgent = original_ai_agent_cls
         if previous_run_agent is not None:
             sys.modules["run_agent"] = previous_run_agent
         elif not real_model:

@@ -57,6 +57,19 @@ from utils import base_url_host_matches
 # ``logger = logging.getLogger(__name__)``, which resolves to "run_agent"
 # from inside that module.)
 logger = logging.getLogger("run_agent")
+_TIMING_HOOK = None
+
+
+def set_init_timing_hook(hook):
+    global _TIMING_HOOK
+    previous = _TIMING_HOOK
+    _TIMING_HOOK = hook
+    return previous
+
+
+def _mark_timing(label: str) -> None:
+    if callable(_TIMING_HOOK):
+        _TIMING_HOOK(label)
 
 
 def _ra():
@@ -272,6 +285,7 @@ def init_agent(
             remain skipped.
     """
     _install_safe_stdio()
+    _mark_timing("agent_init.start")
 
     agent.model = model
     agent.max_iterations = max_iterations
@@ -609,6 +623,7 @@ def init_agent(
     # access for Codex Responses API streaming.
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
+    _mark_timing("agent_init.before_client")
 
     # Resolve per-provider / per-model request timeout once up front so
     # every client construction path below (Anthropic native, OpenAI-wire,
@@ -920,6 +935,7 @@ def init_agent(
                     print("⚠️  Warning: API key appears invalid or missing")
         except Exception as e:
             raise RuntimeError(f"Failed to initialize OpenAI client: {e}")
+    _mark_timing("agent_init.after_client")
     
     # Provider fallback chain — ordered list of backup providers tried
     # when the primary is exhausted (rate-limit, overload, connection
@@ -947,11 +963,13 @@ def init_agent(
                   " → ".join(f"{f['model']} ({f['provider']})" for f in agent._fallback_chain))
 
     # Get available tools with filtering
+    _mark_timing("agent_init.before_tools")
     agent.tools = _ra().get_tool_definitions(
         enabled_toolsets=enabled_toolsets,
         disabled_toolsets=disabled_toolsets,
         quiet_mode=agent.quiet_mode,
     )
+    _mark_timing("agent_init.after_tools")
     
     # Show tool configuration and store valid tool names for validation
     agent.valid_tool_names = set()
@@ -1061,6 +1079,7 @@ def init_agent(
     agent._cached_system_prompt: Optional[str] = None
     
     # Filesystem checkpoint manager (transparent — not a tool)
+    _mark_timing("agent_init.before_session_state")
     from tools.checkpoint_manager import CheckpointManager
     agent._checkpoint_mgr = CheckpointManager(
         enabled=checkpoints_enabled,
@@ -1110,6 +1129,7 @@ def init_agent(
     agent._memory_nudge_interval = 10
     agent._turns_since_memory = 0
     agent._iters_since_skill = 0
+    _mark_timing("agent_init.before_memory")
     if not skip_memory:
         try:
             mem_config = _agent_cfg.get("memory", {})
@@ -1225,6 +1245,7 @@ def init_agent(
             if _tname:
                 agent.valid_tool_names.add(_tname)
                 _existing_tool_names.add(_tname)
+    _mark_timing("agent_init.after_memory")
 
     # Skills config: nudge interval for skill creation reminders
     agent._skill_nudge_interval = 10
@@ -1322,6 +1343,7 @@ def init_agent(
     compression_abort_on_summary_failure = str(
         _compression_cfg.get("abort_on_summary_failure", False)
     ).lower() in {"true", "1", "yes"}
+    _mark_timing("agent_init.before_context_engine")
 
     # Read optional explicit context_length override for the auxiliary
     # compression model. Custom endpoints often cannot report this via
@@ -1607,6 +1629,7 @@ def init_agent(
             )
         except Exception as _ce_err:
             _ra().logger.debug("Context engine on_session_start: %s", _ce_err)
+    _mark_timing("agent_init.after_context_engine")
 
     agent._subdirectory_hints = SubdirectoryHintTracker(
         working_dir=os.getenv("TERMINAL_CWD") or None,
@@ -1737,6 +1760,7 @@ def init_agent(
             "anthropic_base_url": agent._anthropic_base_url,
             "is_anthropic_oauth": agent._is_anthropic_oauth,
         })
+    _mark_timing("agent_init.complete")
 
 
 

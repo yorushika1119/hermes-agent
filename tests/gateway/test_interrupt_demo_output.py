@@ -29,7 +29,9 @@ from gateway.session import SessionSource, build_session_key
 from scripts.live_interrupt_demo import (
     KernelRoutingAsyncClient,
     TimingRecorder,
+    install_agent_init_timing_hook,
     collect_assistant_final,
+    install_timed_ai_agent,
     probe_first_turn_gateway_state,
     validate_kernel_glossary_answer,
 )
@@ -130,6 +132,51 @@ def test_timing_recorder_mark_once_skips_duplicate_labels():
     timer.mark_once("same")
 
     assert timer.rows() == [["same", "0.250", "0.250"]]
+
+
+def test_install_timed_ai_agent_records_constructor_span():
+    values = iter([10.0, 10.1, 10.2, 10.6])
+    timer = TimingRecorder(True, clock=lambda: next(values))
+
+    class _OriginalAgent:
+        def __init__(self, value):
+            self.value = value
+
+    module = SimpleNamespace(AIAgent=_OriginalAgent)
+
+    original = install_timed_ai_agent(timer, module)
+    agent = module.AIAgent("demo")
+
+    assert original is _OriginalAgent
+    assert isinstance(agent, _OriginalAgent)
+    assert agent.value == "demo"
+    assert timer.rows() == [
+        ["gateway.ai_agent_init_1.started", "0.100", "0.100"],
+        ["gateway.ai_agent_init_1", "0.400", "0.600"],
+    ]
+
+
+def test_install_agent_init_timing_hook_prefixes_counted_labels():
+    values = iter([1.0, 1.2, 1.5, 2.0])
+    timer = TimingRecorder(True, clock=lambda: next(values))
+    state = {"hook": "previous"}
+
+    def _set_hook(hook):
+        previous = state["hook"]
+        state["hook"] = hook
+        return previous
+
+    module = SimpleNamespace(set_init_timing_hook=_set_hook)
+
+    previous = install_agent_init_timing_hook(timer, module)
+    state["hook"]("agent_init.start")
+    state["hook"]("agent_init.start")
+
+    assert previous == "previous"
+    assert timer.rows() == [
+        ["gateway.agent_init.start_1", "0.200", "0.200"],
+        ["gateway.agent_init.start_2", "0.300", "0.500"],
+    ]
 
 
 @pytest.mark.asyncio

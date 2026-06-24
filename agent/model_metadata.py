@@ -419,6 +419,17 @@ def _is_known_provider_base_url(base_url: str) -> bool:
     return _infer_provider_from_url(base_url) is not None
 
 
+def _should_probe_ollama_api_show(base_url: str, effective_provider: str = "") -> bool:
+    if not base_url:
+        return False
+    provider = (effective_provider or "").strip().lower()
+    if provider in {"ollama", "ollama-cloud"}:
+        return True
+    if is_local_endpoint(base_url):
+        return True
+    return not _is_known_provider_base_url(base_url)
+
+
 def is_local_endpoint(base_url: str) -> bool:
     """Return True if base_url points to a local machine.
 
@@ -1807,7 +1818,7 @@ def get_model_context_length(
     # For non-Ollama servers (OpenAI, Anthropic, etc.), the POST returns
     # 404/405 quickly.  Results are cached, so the hit is per-model+URL,
     # once per hour.
-    if base_url:
+    if _should_probe_ollama_api_show(base_url, effective_provider):
         ctx = _query_ollama_api_show(model, base_url, api_key=api_key)
         if ctx is not None:
             save_context_length(model, base_url, ctx)

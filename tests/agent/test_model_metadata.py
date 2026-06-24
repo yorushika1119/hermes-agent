@@ -220,6 +220,45 @@ class TestDefaultContextLengths:
                     f"{model_id}: expected {expected_ctx}, got {actual}"
                 )
 
+    def test_ollama_api_show_probe_skips_known_cloud_providers(self):
+        from agent.model_metadata import _should_probe_ollama_api_show
+
+        assert not _should_probe_ollama_api_show(
+            "https://api.deepseek.com/v1",
+            "deepseek",
+        )
+        assert not _should_probe_ollama_api_show(
+            "https://api.openai.com/v1",
+            "openai",
+        )
+        assert _should_probe_ollama_api_show(
+            "https://ollama.com/v1",
+            "ollama-cloud",
+        )
+        assert _should_probe_ollama_api_show(
+            "http://localhost:11434/v1",
+            "",
+        )
+        assert _should_probe_ollama_api_show(
+            "https://unknown-llm.example.com/v1",
+            "",
+        )
+
+    def test_deepseek_context_lookup_does_not_probe_ollama_api_show(self):
+        from agent.model_metadata import get_model_context_length
+        from unittest.mock import patch as mock_patch
+
+        with mock_patch("agent.model_metadata.get_cached_context_length", return_value=None), \
+             mock_patch("agent.model_metadata._query_ollama_api_show") as mock_ollama:
+            ctx = get_model_context_length(
+                "deepseek-chat",
+                base_url="https://api.deepseek.com/v1",
+                provider="deepseek",
+            )
+
+        assert ctx == 1_000_000
+        mock_ollama.assert_not_called()
+
     def test_openrouter_live_metadata_beats_hardcoded_catchall(self):
         """OpenRouter-routed slugs resolve via the live OR catalog before the
         hardcoded family catch-all.
