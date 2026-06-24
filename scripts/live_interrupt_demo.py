@@ -86,6 +86,23 @@ class TimingRecorder:
         self._rows.append((label, now - started_at, now - self._start))
         self._last = now
 
+    def add_remote_timings(self, prefix: str, timings) -> None:
+        if not self.enabled or not isinstance(timings, list):
+            return
+        for item in timings:
+            if not isinstance(item, dict):
+                continue
+            step = str(item.get("step") or "").strip()
+            if not step:
+                continue
+            self._rows.append(
+                (
+                    f"{prefix}.{step}",
+                    float(item.get("duration_s") or 0.0),
+                    float(item.get("total_s") or 0.0),
+                )
+            )
+
     def rows(self) -> list[list[str]]:
         return [
             [label, f"{delta:.3f}", f"{total:.3f}"]
@@ -584,6 +601,7 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
 
         adapter = CaptureAdapter()
         runner = make_runner(adapter)
+        runner._kernel_debug_timings = timing
         if timing:
             dispatch_counter = 0
             original_dispatch_kernel_user_message = runner._dispatch_kernel_user_message
@@ -593,10 +611,17 @@ async def main(real_model: bool = False, scenario: str = "interrupt", timing: bo
                 dispatch_counter += 1
                 label = f"kms_dispatch_{dispatch_counter}"
                 started_at = timer.start_span()
+                event = args[0] if args else None
+                existing_dispatch = getattr(event, "_kernel_dispatch", None)
+                had_cached_dispatch = isinstance(existing_dispatch, dict) and bool(existing_dispatch)
+                result = None
                 try:
-                    return await original_dispatch_kernel_user_message(*args, **kwargs)
+                    result = await original_dispatch_kernel_user_message(*args, **kwargs)
+                    return result
                 finally:
                     timer.end_span(label, started_at)
+                    if isinstance(result, dict) and not had_cached_dispatch:
+                        timer.add_remote_timings(label, result.get("debug_timings"))
 
             agent_run_counter = 0
             original_run_agent = runner._run_agent

@@ -104,6 +104,23 @@ def test_timing_recorder_records_delta_and_total_seconds():
     ]
 
 
+def test_timing_recorder_adds_prefixed_remote_timings():
+    timer = TimingRecorder(True, clock=lambda: 1.0)
+
+    timer.add_remote_timings(
+        "kms_dispatch_1",
+        [
+            {"step": "prepare", "duration_s": 1.25, "total_s": 1.25},
+            {"step": "execute", "duration_s": 2.5, "total_s": 3.75},
+        ],
+    )
+
+    assert timer.rows() == [
+        ["kms_dispatch_1.prepare", "1.250", "1.250"],
+        ["kms_dispatch_1.execute", "2.500", "3.750"],
+    ]
+
+
 @pytest.mark.asyncio
 async def test_kernel_routing_async_client_keeps_external_model_calls_real():
     class _FakeClient:

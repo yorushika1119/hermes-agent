@@ -3565,6 +3565,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             "target_session_id": self._kernel_session_ids.get(session_key, ""),
             "mode": mode,
         }
+        if getattr(self, "_kernel_debug_timings", False):
+            payload["debug_timings"] = True
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.post(
