@@ -114,6 +114,64 @@ def collect_assistant_final(sent_texts: list[str], *, real_model: bool) -> str:
     return "".join(chunk for chunk in chunks if chunk).strip()
 
 
+class KernelRoutingAsyncClient:
+    """Route demo Kernel calls to ASGI while preserving real external HTTP calls."""
+
+    def __init__(
+        self,
+        *,
+        kernel_transport,
+        real_async_client,
+        timeout=5.0,
+        **kwargs,
+    ):
+        self._kernel_base_url = "http://kernel.test"
+        self._kernel_client = real_async_client(
+            transport=kernel_transport,
+            base_url=self._kernel_base_url,
+            timeout=timeout,
+        )
+        self._real_async_client = real_async_client
+        self._real_client = None
+        self._real_timeout = timeout
+        self._real_kwargs = kwargs
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        await self.aclose()
+        return False
+
+    async def aclose(self):
+        await self._kernel_client.aclose()
+        if self._real_client is not None:
+            await self._real_client.aclose()
+
+    def _get_real_client(self):
+        if self._real_client is None:
+            self._real_client = self._real_async_client(
+                timeout=self._real_timeout,
+                **self._real_kwargs,
+            )
+        return self._real_client
+
+    def _client_for_url(self, url):
+        text = str(url)
+        if text.startswith(self._kernel_base_url) or text.startswith("/"):
+            return self._kernel_client
+        return self._get_real_client()
+
+    async def post(self, url, *args, **kwargs):
+        return await self._client_for_url(url).post(url, *args, **kwargs)
+
+    async def delete(self, url, *args, **kwargs):
+        return await self._client_for_url(url).delete(url, *args, **kwargs)
+
+    async def get(self, url, *args, **kwargs):
+        return await self._client_for_url(url).get(url, *args, **kwargs)
+
+
 class DemoAgent:
     def __init__(self, **kwargs):
         self.model = kwargs.get("model", "demo-model")
@@ -410,7 +468,9 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
     temp_home = None
     original_tools_config = None
     previous_deepseek_api_key = None
+    previous_stage_deepseek_api_keys = None
     original_gateway_values = None
+    original_httpx_async_client = httpx.AsyncClient
     try:
         if real_model:
             from run_agent import AIAgent  # noqa: F401
@@ -422,9 +482,13 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
 
             import hermes_cli.tools_config as tools_config
             from src.kms import pipeline as kms_pipeline
+            from src.kms.pipeline_stages import normalize as kms_normalize
 
             original_tools_config = tools_config._get_platform_tools
             previous_deepseek_api_key = kms_pipeline.DEEPSEEK_API_KEY
+            previous_stage_deepseek_api_keys = {
+                "normalize": kms_normalize.DEEPSEEK_API_KEY,
+            }
             original_gateway_values = {
                 "_hermes_home": getattr(gateway_run, "_hermes_home", None),
                 "_env_path": getattr(gateway_run, "_env_path", None),
@@ -454,31 +518,32 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
             }
             tools_config._get_platform_tools = lambda user_config, platform_key: {"core"}
             kms_pipeline.DEEPSEEK_API_KEY = ""
+            kms_normalize.DEEPSEEK_API_KEY = ""
 
         store, engine = await build_kernel_engine()
         kernel_api_server._store = store
         kernel_api_server._engine = engine
-        kernel_api_server._kms_manager = KmsManager(store, engine)
+        kernel_api_server._kms_manager = KmsManager(
+            store,
+            engine,
+            enable_llm_router=False,
+            enable_llm_intent=False,
+        )
 
         transport = httpx.ASGITransport(app=kernel_api_server.app)
-        real_async_client = httpx.AsyncClient
+        real_async_client = original_httpx_async_client
 
-        class KernelClient:
-            def __init__(self, timeout=5.0):
-                self._client = real_async_client(
-                    transport=transport,
-                    base_url="http://kernel.test",
+        class DemoAsyncClient(KernelRoutingAsyncClient):
+            def __init__(self, timeout=5.0, **kwargs):
+                super().__init__(
+                    kernel_transport=transport,
+                    real_async_client=real_async_client,
                     timeout=timeout,
+                    **kwargs,
                 )
 
-            async def __aenter__(self):
-                return self._client
-
-            async def __aexit__(self, exc_type, exc, tb):
-                await self._client.aclose()
-                return False
-
-        gateway_run.httpx.AsyncClient = KernelClient
+        httpx.AsyncClient = DemoAsyncClient
+        gateway_run.httpx.AsyncClient = DemoAsyncClient
 
         adapter = CaptureAdapter()
         runner = make_runner(adapter)
@@ -515,7 +580,12 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
 
         print("USER#1:", first.text, flush=True)
         await adapter.handle_message(first)
-        first_dispatch = await wait_for_first_turn_ready(runner, first, session_key)
+        first_dispatch = await wait_for_first_turn_ready(
+            runner,
+            first,
+            session_key,
+            timeout=75.0 if real_model else 10.0,
+        )
         print(
             "KERNEL_AFTER_USER#1:",
             {
@@ -526,6 +596,10 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
             },
             flush=True,
         )
+        if first_dispatch.get("action") != "start_new_task":
+            raise AssertionError(
+                "first turn did not reach KMS start_new_task before the interrupt step"
+            )
 
         if second_delay:
             await asyncio.sleep(second_delay)
@@ -561,12 +635,29 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
                     flush=True,
                 )
 
-        deadline = time.monotonic() + (120.0 if real_model else 6.0)
+        deadline = time.monotonic() + (120.0 if real_model else 60.0)
         while time.monotonic() < deadline:
             pending = adapter._session_tasks.get(session_key)
             active = session_key in adapter._active_sessions
             if not active and (pending is None or pending.done()):
-                break
+                thinker_now = await engine.get_thinker_view(kernel_session_id)
+                dispatches_now = await store.list_thinker_dispatches(
+                    kernel_session_id=kernel_session_id,
+                )
+                refs_now = await store.list_task_conversation_refs(
+                    kernel_session_id=kernel_session_id,
+                )
+                has_final_ref = any(
+                    ref.role == "assistant" and ref.message_ref_id
+                    for ref in refs_now
+                )
+                if all(
+                    item.status.value not in {"pending", "claimed", "running"}
+                    for item in dispatches_now
+                ) and thinker_now["cancellation"]["active_run_id"] == "" and (
+                    has_final_ref or scenario == "kernel-status"
+                ):
+                    break
             await asyncio.sleep(0.1)
 
         sent_texts = [item["content"] for item in adapter.sent if isinstance(item.get("content"), str)]
@@ -694,7 +785,12 @@ async def main(real_model: bool = False, scenario: str = "interrupt"):
         if previous_deepseek_api_key is not None:
             from src.kms import pipeline as kms_pipeline
             kms_pipeline.DEEPSEEK_API_KEY = previous_deepseek_api_key
+        if previous_stage_deepseek_api_keys is not None:
+            from src.kms.pipeline_stages import normalize as kms_normalize
 
+            kms_normalize.DEEPSEEK_API_KEY = previous_stage_deepseek_api_keys["normalize"]
+
+        httpx.AsyncClient = original_httpx_async_client
         if original_gateway_values is not None:
             gateway_run._hermes_home = original_gateway_values["_hermes_home"]
             gateway_run._env_path = original_gateway_values["_env_path"]

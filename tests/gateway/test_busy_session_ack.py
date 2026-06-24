@@ -3,6 +3,7 @@
 Verifies that users get an immediate status response instead of total silence
 when the agent is working on a task. See PR fix for the @Lonely__MH report.
 """
+import asyncio
 import os
 import time
 import uuid
@@ -216,6 +217,26 @@ class TestBusySessionAck:
 
         # Verify agent interrupt was called
         agent.interrupt.assert_called_once_with("Are you working?")
+
+    @pytest.mark.asyncio
+    async def test_interrupt_busy_message_sets_adapter_interrupt_event_when_agent_pending(self):
+        """Pending agent startup still needs the adapter interrupt marker."""
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "interrupt"
+        adapter = _make_adapter()
+
+        event = _make_event(text="replace the current task")
+        sk = build_session_key(event.source)
+        adapter._active_sessions = {sk: asyncio.Event()}
+        runner._running_agents[sk] = sentinel
+        runner.adapters[event.source.platform] = adapter
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        assert adapter._active_sessions[sk].is_set()
+        assert sk in adapter._pending_messages
+        adapter._send_with_retry.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_queue_mode_suppresses_interrupt_and_updates_ack(self):

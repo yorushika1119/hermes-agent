@@ -26,7 +26,11 @@ import gateway.run as gateway_run
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 from gateway.session import SessionSource, build_session_key
-from scripts.live_interrupt_demo import collect_assistant_final, validate_kernel_glossary_answer
+from scripts.live_interrupt_demo import (
+    KernelRoutingAsyncClient,
+    collect_assistant_final,
+    validate_kernel_glossary_answer,
+)
 
 
 KERNEL_ROOT = Path("C:/program1/agent-state-kernel")
@@ -81,6 +85,49 @@ def test_collect_assistant_final_reassembles_real_model_stream_chunks():
     assert "KMS vs Kernel" in final
     assert "Interrupting current task" not in final
     validate_kernel_glossary_answer(final)
+
+
+@pytest.mark.asyncio
+async def test_kernel_routing_async_client_keeps_external_model_calls_real():
+    class _FakeClient:
+        instances = []
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.calls = []
+            type(self).instances.append(self)
+
+        async def post(self, url, *args, **kwargs):
+            self.calls.append(("post", str(url)))
+            return SimpleNamespace(status_code=200)
+
+        async def delete(self, url, *args, **kwargs):
+            self.calls.append(("delete", str(url)))
+            return SimpleNamespace(status_code=200)
+
+        async def get(self, url, *args, **kwargs):
+            self.calls.append(("get", str(url)))
+            return SimpleNamespace(status_code=200)
+
+        async def aclose(self):
+            self.calls.append(("close", ""))
+
+    client = KernelRoutingAsyncClient(
+        kernel_transport="kernel-transport",
+        real_async_client=_FakeClient,
+        timeout=5.0,
+    )
+
+    await client.post("http://kernel.test/kms/request")
+    assert len(_FakeClient.instances) == 1
+
+    await client.post("https://api.deepseek.com/v1/chat/completions")
+    await client.aclose()
+
+    kernel_client, real_client = _FakeClient.instances
+    assert kernel_client.kwargs["transport"] == "kernel-transport"
+    assert ("post", "http://kernel.test/kms/request") in kernel_client.calls
+    assert ("post", "https://api.deepseek.com/v1/chat/completions") in real_client.calls
 
 
 class _DemoAgent:
@@ -402,9 +449,11 @@ async def test_interrupt_demo_only_second_turn_delivers_final_output(monkeypatch
 
     import hermes_cli.tools_config as tools_config
     from src.kms import pipeline as kms_pipeline
+    from src.kms.pipeline_stages import normalize as kms_normalize
 
     monkeypatch.setattr(tools_config, "_get_platform_tools", lambda user_config, platform_key: {"core"})
     monkeypatch.setattr(kms_pipeline, "DEEPSEEK_API_KEY", "")
+    monkeypatch.setattr(kms_normalize, "DEEPSEEK_API_KEY", "")
     monkeypatch.setenv("HERMES_TELEGRAM_HOME_CHANNEL", "demo-home")
 
     store, engine = await _build_kernel_engine()
@@ -413,7 +462,12 @@ async def test_interrupt_demo_only_second_turn_delivers_final_output(monkeypatch
     previous_kms_manager = kernel_api_server._kms_manager
     kernel_api_server._store = store
     kernel_api_server._engine = engine
-    kernel_api_server._kms_manager = KmsManager(store, engine)
+    kernel_api_server._kms_manager = KmsManager(
+        store,
+        engine,
+        enable_llm_router=False,
+        enable_llm_intent=False,
+    )
 
     transport = httpx.ASGITransport(app=kernel_api_server.app)
     real_async_client = httpx.AsyncClient
@@ -532,9 +586,11 @@ async def test_kernel_status_query_replies_without_interrupting_running_turn(mon
 
     import hermes_cli.tools_config as tools_config
     from src.kms import pipeline as kms_pipeline
+    from src.kms.pipeline_stages import normalize as kms_normalize
 
     monkeypatch.setattr(tools_config, "_get_platform_tools", lambda user_config, platform_key: {"core"})
     monkeypatch.setattr(kms_pipeline, "DEEPSEEK_API_KEY", "")
+    monkeypatch.setattr(kms_normalize, "DEEPSEEK_API_KEY", "")
     monkeypatch.setenv("HERMES_TELEGRAM_HOME_CHANNEL", "demo-home")
 
     store, engine = await _build_kernel_engine()
@@ -543,7 +599,12 @@ async def test_kernel_status_query_replies_without_interrupting_running_turn(mon
     previous_kms_manager = kernel_api_server._kms_manager
     kernel_api_server._store = store
     kernel_api_server._engine = engine
-    kernel_api_server._kms_manager = KmsManager(store, engine)
+    kernel_api_server._kms_manager = KmsManager(
+        store,
+        engine,
+        enable_llm_router=False,
+        enable_llm_intent=False,
+    )
 
     transport = httpx.ASGITransport(app=kernel_api_server.app)
     real_async_client = httpx.AsyncClient

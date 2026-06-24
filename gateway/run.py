@@ -4449,6 +4449,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         is_queue_mode = effective_mode == "queue"
         is_steer_mode = effective_mode == "steer"
 
+        if effective_mode == "interrupt":
+            active_sessions = getattr(adapter, "_active_sessions", None)
+            interrupt_event = (
+                active_sessions.get(session_key)
+                if isinstance(active_sessions, dict)
+                else None
+            )
+            if interrupt_event is not None:
+                interrupt_event.set()
+
         # If not in queue/steer mode, interrupt the running agent immediately.
         # This aborts in-flight tool calls and causes the agent loop to exit
         # at the next check point.
